@@ -45,24 +45,30 @@ def test_cache_built_from_sql_matches_the_hierarchy(db, sql_cache):  # noqa: F81
         assert sql_cache.atp_to_name[term] == names.get(term, term)
         assert sorted(sql_cache.atp_to_children.get(term, [])) == sorted(children.get(term, [])), term
         parents = [p for p, kids in children.items() if term in kids]
-        # a term with several parents (ATP:0000141) keeps one of them, as the BFS always did; the
+        # a term with several parents keeps one of them, as the BFS always did; the
         # mock's choice for it is arbitrary
         assert sql_cache.atp_to_parent[term] in parents, term
         if len(parents) == 1 and term in parent:
             assert sql_cache.atp_to_parent[term] == parent[term], term
 
 
+# the data context tree of the 2026-10-30 ATP release (SCRUM-6815): ATP:0000405 experimental data
+# under ATP:0000324 mentioned data; the deprecated ATP:0000325 and ATP:0000326 have no parent
+DATA_CONTEXT_UNDER_324 = ['ATP:0000360', 'ATP:0000405', 'ATP:0000406', 'ATP:0000409', 'ATP:0000407',
+                          'ATP:0000408', 'ATP:0000327', 'ATP:0000328', 'ATP:0000410']
+
+
 def test_ancestors_and_descendants_from_the_cache(db, sql_cache):  # noqa: F811
-    assert sql_cache.atp_get_all_ancestors('ATP:0000325') == ['ATP:0000324', 'ATP:0000323']
+    assert sql_cache.atp_get_all_ancestors('ATP:0000405') == ['ATP:0000324', 'ATP:0000323']
     assert sorted(sql_cache.atp_get_all_descendants('ATP:0000323')) == sorted(
-        ['ATP:0000324', 'ATP:0000326', 'ATP:0000360', 'ATP:0000325', 'ATP:0000328', 'ATP:0000327'])
+        ['ATP:0000324', 'ATP:0000404'] + DATA_CONTEXT_UNDER_324)
 
 
 def test_closure_ancestors_and_descendants_of_any_term(db):  # noqa: F811
-    assert set(helpers._sql_ontology_ancestors_or_descendants('ATP:0000325', 'ancestors')) >= {
+    assert set(helpers._sql_ontology_ancestors_or_descendants('ATP:0000405', 'ancestors')) >= {
         'ATP:0000324', 'ATP:0000323'}
-    assert set(helpers._sql_ontology_ancestors_or_descendants('ATP:0000324', 'descendants')) == {
-        'ATP:0000360', 'ATP:0000325'}
+    assert set(helpers._sql_ontology_ancestors_or_descendants('ATP:0000324', 'descendants')) == set(
+        DATA_CONTEXT_UNDER_324)
 
 
 def test_invalid_ids_and_names(db, sql_cache):  # noqa: F811

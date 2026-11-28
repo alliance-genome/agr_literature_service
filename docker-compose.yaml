@@ -90,7 +90,10 @@ services:
       args:
         REG: ${REG}
         ALLIANCE_RELEASE: ${ALLIANCE_RELEASE}
-    environment:
+        GIT_SHA: ${GIT_SHA:-unknown}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
+    # shared with conversion_worker, which runs the same code (SCRUM-6998)
+    environment: &api_environment
       API_PORT: "${API_PORT}"
       API_SERVER: "${API_SERVER}"
       PYTHONPATH: "/usr/local/bin/src/literature/"
@@ -129,10 +132,14 @@ services:
       ATEAM_FETCH_TTL_SECONDS: "${ATEAM_FETCH_TTL_SECONDS:-900}"
       SGD_API_URL: "${SGD_API_URL}"
       PDFX_API_URL: "${PDFX_API_URL}"
+      PDFX_POLL_TIMEOUT: "${PDFX_POLL_TIMEOUT:-}"  # seconds to wait for a PDFX job (default 1800)
       OPENAI_API_KEY: "${OPENAI_API_KEY}"
       GUNICORN_WORKERS: "${GUNICORN_WORKERS:-4}"  # Number of worker processes (default: 4)
       LOG_LEVEL: "${LOG_LEVEL:-info}"  # Gunicorn log level (default: info)
       DEBEZIUM_STATUS_PATH: "${DEBEZIUM_STATUS_PATH:-/var/lib/debezium_status}"
+      # on-demand conversion jobs, shared by api and conversion_worker (SCRUM-6998)
+      CONVERSION_JOB_STATE_DIR: "/var/lib/abc_conversion_jobs"
+      CONVERSION_WORKER_CONCURRENCY: "${CONVERSION_WORKER_CONCURRENCY:-4}"
       SKIP_AUTH_ON_READ_ENDPOINTS_FOR_IP: "${SKIP_AUTH_ON_READ_ENDPOINTS_FOR_IP}"
       SKIP_AUTH_ON_ALL_ENDPOINTS_FOR_IP: "${SKIP_AUTH_ON_ALL_ENDPOINTS_FOR_IP}"
     hostname: literature_api
@@ -141,8 +148,38 @@ services:
     volumes:
       - "${LOG_PATH:-.}:/var/log/automated_scripts"
       - "${DEBEZIUM_STATUS_PATH:-agr-literature-debezium-status}:/var/lib/debezium_status"
+      - "${CONVERSION_JOB_STATE_PATH:-agr-literature-conversion-jobs}:/var/lib/abc_conversion_jobs"
     ports:
       - "${API_PORT}:8080"
+
+  # Runs the on-demand file conversions the api queues (SCRUM-6998), so that
+  # gunicorn recycling the api's workers and api releases never end one. Same
+  # image and environment as api; the job state is on the volume both mount.
+  # Every deployment restarts it (restart-api*): on SIGTERM it re-queues its
+  # running jobs, and the new worker resumes them.
+  conversion_worker:
+    container_name: agr.literature.${ENV_STATE}.conversion_worker.${COMPOSE_PROJECT_NAME}
+    restart: always
+    logging:
+      driver: gelf
+      options:
+        gelf-address: 'udp://logs.alliancegenome.org:12201'
+    build:
+      context: .
+      dockerfile: docker/api.dockerfile
+      args:
+        REG: ${REG}
+        ALLIANCE_RELEASE: ${ALLIANCE_RELEASE}
+        GIT_SHA: ${GIT_SHA:-unknown}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
+    command: ["python3", "-m", "agr_literature_service.api.utils.conversion_worker"]
+    environment: *api_environment
+    hostname: conversion_worker
+    networks:
+      - agr-literature
+    volumes:
+      - "${LOG_PATH:-.}:/var/log/automated_scripts"
+      - "${CONVERSION_JOB_STATE_PATH:-agr-literature-conversion-jobs}:/var/lib/abc_conversion_jobs"
 
   xml_processing:
     container_name: agr.literature.${ENV_STATE}.xml_processing.${COMPOSE_PROJECT_NAME}
@@ -204,6 +241,8 @@ services:
       args:
         REG: ${REG}
         ALLIANCE_RELEASE: ${ALLIANCE_RELEASE}
+        GIT_SHA: ${GIT_SHA:-unknown}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
     environment:
       PYTHONPATH: "/usr/src/app"
       XML_PATH: "/usr/src/app/agr_literature_service/lit_processing/data_ingest/tmp/"
@@ -249,6 +288,7 @@ services:
       DEBEZIUM_KSQLDB_PORT: "${DEBEZIUM_KSQLDB_PORT}"
       TZ: "UTC"
       PDFX_API_URL: "${PDFX_API_URL}"
+      PDFX_POLL_TIMEOUT: "${PDFX_POLL_TIMEOUT:-}"  # seconds to wait for a PDFX job (default 1800)
       OPENAI_API_KEY: "${OPENAI_API_KEY}"
       SGD_API_URL: "${SGD_API_URL}"
     volumes:
@@ -328,6 +368,7 @@ services:
       ATEAM_API_URL: "${ATEAM_API_URL}"
       ATEAM_FETCH_TTL_SECONDS: "${ATEAM_FETCH_TTL_SECONDS:-900}"
       PDFX_API_URL: "${PDFX_API_URL}"
+      PDFX_POLL_TIMEOUT: "${PDFX_POLL_TIMEOUT:-}"  # seconds to wait for a PDFX job (default 1800)
       PSQL_USERNAME: "${PSQL_USERNAME}"
       PSQL_PASSWORD: "${PSQL_PASSWORD}"
       PSQL_HOST: "${PSQL_HOST}"
@@ -362,7 +403,11 @@ services:
       driver: gelf
       options:
         gelf-address: 'udp://logs.alliancegenome.org:12201'
-    image: quay.io/debezium/zookeeper:${DEBEZIUM_VERSION}
+    build:
+      context: .
+      dockerfile: docker/debezium_zookeeper.dockerfile
+      args:
+        DEBEZIUM_VERSION: ${DEBEZIUM_VERSION}
     ports:
       - 2181:2181
       - 2888:2888
@@ -472,21 +517,25 @@ services:
       - KSQL_HOST_NAME=dbz_ksql_server
       - KSQL_APPLICATION_ID="cp-all-in-one"
       - KSQL_LISTENERS=http://0.0.0.0:8088
+      # SCRUM-6796: the Confluent support-metrics client phones version-check.confluent.io once a
+      # day, which the boxes cannot resolve, and logs 4 ERROR lines each time it fails.
+      - KSQL_CONFLUENT_SUPPORT_METRICS_ENABLE=false
       # --- SCRUM-6231: reindex was disk-write-bound (ksqlDB RocksDB ~405 MB/s saturating EBS) ---
       # cache.max.bytes.buffering=0 forced ksqlDB to flush every record straight to RocksDB.
       # Re-enable the Kafka Streams record cache to batch/dedupe writes before they hit disk.
-      # NOTE: this cache is PER persistent query (61 CTAS in ksql_queries.ksql -- 34 before the
+      # NOTE: this cache is PER persistent query (57 CTAS in ksql_queries.ksql -- 34 before the
       # SCRUM-6519 spine split the private chain into 14 narrow links, 44 before SCRUM-6720 added the
-      # ontologyterm joins, 61 with SCRUM-1463's journal title), so total on-heap cache ~= 61 x value.
+      # ontologyterm joins, 61 with SCRUM-1463's journal title, 57 since SCRUM-6861 dropped
+      # manual_indexing_tag), so total on-heap cache ~= 57 x value.
       # Sized for the m5.4xlarge (16 vCPU / 64 GB):
-      #   150 MB/query x 61 ~= 9 GB of the 16 GB ksqlDB heap (bumped below).
+      #   150 MB/query x 57 ~= 8.6 GB of the 16 GB ksqlDB heap (bumped below).
       # Raised 100->150 MB to coalesce/dedupe more state-store updates in memory during the
       # ramp-up rebuild before they reach RocksDB (fewer SST writes). Steady-state latency is
       # unaffected: the 3s commit interval still bounds flush staleness. Can push toward 200 MB
       # (and heap to 24 GB) IF `free -g` shows headroom alongside Kafka/ES/connector on the box.
       # Env-overridable (default = dev m5.4xlarge sizing). Scale DOWN with the heap on smaller boxes:
-      # the cache is PER persistent query (61), so total on-heap cache ~= 61 x this value. Prod
-      # m5.2xlarge (8g heap) uses DBZ_KSQL_CACHE_MAX_BYTES=78643200 (75 MiB -> ~4.5 GB across queries;
+      # the cache is PER persistent query (57), so total on-heap cache ~= 57 x this value. Prod
+      # m5.2xlarge (8g heap) uses DBZ_KSQL_CACHE_MAX_BYTES=78643200 (75 MiB -> ~4.2 GB across queries;
       # ~3.3 GB before SCRUM-6720 -- check heap headroom there before the cutover rebuild).
       - KSQL_KSQL_STREAMS_CACHE_MAX_BYTES_BUFFERING=${DBZ_KSQL_CACHE_MAX_BYTES:-157286400}
       # Commit/flush interval, balancing two MEASURED constraints from the dev reindex:
@@ -661,6 +710,7 @@ volumes:
   agr-literature-es-data:
   agr-logs:
   agr-literature-debezium-status:
+  agr-literature-conversion-jobs:
 
 networks:
   agr-literature:

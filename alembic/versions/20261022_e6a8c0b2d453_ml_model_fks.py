@@ -4,7 +4,7 @@ Revision ID: e6a8c0b2d453
 Revises: d3f5a7c9e142
 Create Date: 2026-10-22 16:00:00.000000
 
-SCRUM-6720 Phase 1, the pattern of b8d2f4e6a031 on four nullable columns:
+SCRUM-6720 Phase 1, the pattern of d3f5a7c9e142 on four nullable columns:
 
   ml_model.topic         -> topic_id         (ATPTerm, indexed)
   ml_model.species       -> species_id       (NCBITaxonTerm)

@@ -86,6 +86,13 @@ EXTRA_TEST_TERMS = ('ATP:0000061', 'ATP:0000062', 'ATP:0000110',
                     'ATP:curation_tag', 'ATP:curation_test', 'ATP:topic1', 'ATP:topic2', 'ATP:topic3',
                     # indexing priority process and priorities (set_priority uses them as workflow tags)
                     'ATP:0000210', 'ATP:0000211', 'ATP:0000212', 'ATP:0000213',
+                    # terms main's code and tests use since the 2026-11-28 merge: the corpus-entry tag
+                    # (SCRUM-6845), "no genetic data" and its workflow/curation tags (SCRUM-6672/7000),
+                    # gene extraction failed (SCRUM-6828) and the other tags those tests set directly
+                    'ATP:0000358', 'ATP:0000402', 'ATP:0000207', 'ATP:0000208', 'ATP:0000216', 'ATP:0000226',
+                    'ATP:0000304', 'ATP:0000355', 'ATP:0000010', 'ATP:0000220', 'ATP:0000239',
+                    # WB curation status form topics and statuses (SCRUM-6456 one-off test)
+                    'ATP:0000011', 'ATP:0000012', 'ATP:0000013', 'ATP:0000014', 'ATP:0000036', 'ATP:0000236',
                     # source_evidence_assertion values (SCRUM-6720 tag_source): ECO terms tests and code use
                     'ECO:0000302', 'ECO:0006151', 'ECO:0006155', 'ECO:0006156', 'ECO:0007669', 'ECO:0008000',
                     'ECO:0008004', 'ECO:0008019', 'ECO:0008021', 'ECO:0008025')
@@ -96,7 +103,7 @@ ENTITY_TAXA = {'WB': 'NCBITaxon:6239', 'FB': 'NCBITaxon:7227', 'SGD': 'NCBITaxon
 
 def closure_rows(children: Dict[str, List[str]]) -> List[Tuple[str, str, int]]:
     """(descendant, ancestor, distance) for every ancestor of every term, at the shortest
-    distance. A term may have several parents (the test hierarchy puts ATP:0000141 under two),
+    distance. A term may have several parents (as in the A-team ontology),
     which the closure keeps and the single-parent cache does not. No self rows."""
     parents: Dict[str, Set[str]] = {}
     for parent, kids in children.items():

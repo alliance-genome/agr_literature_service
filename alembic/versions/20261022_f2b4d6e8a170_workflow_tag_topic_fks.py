@@ -4,7 +4,7 @@ Revision ID: f2b4d6e8a170
 Revises: e6a8c0b2d453
 Create Date: 2026-10-22 18:00:00.000000
 
-SCRUM-6720 Phase 1, the pattern of b8d2f4e6a031 on two NOT NULL columns:
+SCRUM-6720 Phase 1, the pattern of d3f5a7c9e142 on two NOT NULL columns:
 
   workflow_tag_topic.workflow_tag -> workflow_tag_id (ATPTerm, unique index)
   workflow_tag_topic.topic        -> topic_id        (ATPTerm)

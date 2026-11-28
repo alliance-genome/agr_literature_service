@@ -55,7 +55,6 @@ PK_RENAMES = _pk_renames()
 # ontologyterm (workflow_tag.workflow_tag_id is workflow_tag_term_id). Raw SQL must join
 # ontologyterm for the curie; naming the dropped column on its own table is flagged 'curie-column'.
 _CURIE_COLUMNS: Dict[str, Tuple[str, ...]] = {
-    'manual_indexing_tag': ('curation_tag',),
     'indexing_priority': ('predicted_indexing_priority', 'curator_indexing_priority'),
     'ml_model': ('topic', 'species', 'data_novelty', 'data_context'),
     'workflow_tag_topic': ('workflow_tag', 'topic'),

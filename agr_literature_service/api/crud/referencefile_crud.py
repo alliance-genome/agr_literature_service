@@ -7,9 +7,12 @@ import shutil
 import tarfile
 import tempfile
 from itertools import count
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
+from urllib.parse import quote
 
 import boto3  # type: ignore
+from boto3.exceptions import Boto3Error  # type: ignore
+from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
 from fastapi import HTTPException, status, UploadFile
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import and_, or_, text, select
@@ -23,7 +26,7 @@ from agr_literature_service.api.crud.referencefile_utils import read_referencefi
 from agr_literature_service.api.crud.referencefile_mod_utils import create as create_mod_connection, \
     destroy as destroy_mod_association
 from agr_literature_service.api.crud.workflow_tag_crud import get_current_workflow_status, \
-    transition_to_workflow_status, is_file_upload_blocked, create as create_wft, \
+    transition_to_workflow_status, is_file_upload_blocked, \
     reset_workflow_tags_after_deleting_main_pdf
 from agr_literature_service.api.crud.topic_entity_tag_utils import delete_non_manual_tets, \
     has_manual_tet
@@ -34,7 +37,6 @@ from agr_literature_service.api.s3.upload import upload_file_to_bucket
 from agr_literature_service.api.schemas.referencefile_mod_schemas import ReferencefileModSchemaPost
 from agr_literature_service.api.schemas.referencefile_schemas import ReferencefileSchemaPost, \
     ReferencefileSchemaRelated, ReferencefileSchemaUpdate
-from agr_literature_service.api.schemas.workflow_tag_schemas import WorkflowTagSchemaPost
 from agr_literature_service.api.schemas.response_message_schemas import messageEnum
 from agr_literature_service.lit_processing.utils.s3_utils import download_file_from_s3
 from agr_literature_service.api.crud.reference_utils import normalize_reference_curie
@@ -230,6 +232,23 @@ _SOURCE_FILE_CLASSES_FOR_CONVERTED: dict = {}
 for _src_cls, _conv_cls in _CONVERTED_FILE_CLASS_FOR_SOURCE.items():
     _SOURCE_FILE_CLASSES_FOR_CONVERTED.setdefault(_conv_cls, set()).add(_src_cls)
 
+# SCRUM-6977: the class of PDFX's page map of a merged Markdown, by the class of
+# the source PDF. This is the one definition; the mappings below and
+# pdf2md_utils and file_conversion_crud derive from it.
+PAGE_PROVENANCE_FILE_CLASSES: Dict[str, str] = {
+    "main": "converted_page_provenance_main",
+    "supplement": "converted_page_provenance_supplement",
+}
+# merged Markdown class -> the class of its page map
+PAGE_PROVENANCE_FILE_CLASS_FOR_MERGED: Dict[str, str] = {
+    f"converted_merged_{source_class}": page_map_class
+    for source_class, page_map_class in PAGE_PROVENANCE_FILE_CLASSES.items()
+}
+# A page map shares its Markdown's display_name ({source}_merged), so it
+# resolves to the same source PDF.
+for _src_cls, _page_map_cls in PAGE_PROVENANCE_FILE_CLASSES.items():
+    _SOURCE_FILE_CLASSES_FOR_CONVERTED[_page_map_cls] = {_src_cls}
+
 
 def _source_dict(rf: ReferencefileModel) -> dict:
     return {
@@ -249,6 +268,8 @@ def _find_source_for_derived(ref_file: ReferencefileModel, all_files: List[Refer
       (precomputed in ``embedding_source_by_id``: parquet rf id -> source rf).
     - converted_merged_* md -> its source PDF/nXML, via the display-name
       suffix convention (reverse of _find_converted_derived_for_source).
+    - converted_page_provenance_* json -> the source PDF of the merged md it
+      describes, by the same convention (SCRUM-6977).
     Returns the source dict or None when it can't be resolved (e.g. figures,
     source deleted, or convention miss) -- ``source`` is nullable by design.
     """
@@ -473,6 +494,20 @@ def patch(db: Session, referencefile_id: int, request):
     return {"message": messageEnum.updated}
 
 
+def _page_provenance_files_of(db: Session, referencefile: ReferencefileModel) -> List[ReferencefileModel]:
+    """The page maps stored for a merged Markdown row: JSON rows of the matching
+    page-map class with the Markdown's display_name. Empty for any other row."""
+    page_map_class = PAGE_PROVENANCE_FILE_CLASS_FOR_MERGED.get(referencefile.file_class)
+    if page_map_class is None or referencefile.file_extension != "md":
+        return []
+    return db.query(ReferencefileModel).filter(
+        ReferencefileModel.reference_id == referencefile.reference_id,
+        ReferencefileModel.display_name == referencefile.display_name,
+        ReferencefileModel.file_class == page_map_class,
+        ReferencefileModel.file_extension == "json",
+    ).all()
+
+
 def destroy(db: Session, referencefile_id: int, mod_access: ModAccess):
     referencefile: ReferencefileModel = read_referencefile_db_obj(db, referencefile_id)
     reference_id = referencefile.reference_id
@@ -489,6 +524,11 @@ def destroy(db: Session, referencefile_id: int, mod_access: ModAccess):
         # circular import: embedding_file_crud imports this module.)
         from agr_literature_service.api.crud.embedding_file_crud import delete_embeddings_for_source
         delete_embeddings_for_source(db, referencefile.referencefile_id)
+        # PDFX's page map of a merged Markdown (SCRUM-6977) describes only that
+        # Markdown: it goes with it, so a later Markdown of the same name is never
+        # paired with it.
+        for page_map in _page_provenance_files_of(db, referencefile):
+            remove_from_s3_and_db(db, page_map)
         remove_from_s3_and_db(db, referencefile)
     elif mod_access != ModAccess.NO_ACCESS:
         for referencefile_mod in referencefile.referencefile_mods:
@@ -725,14 +765,9 @@ def transition_WFT_for_uploaded_file(db, reference_curie, mod_abbreviation, file
             curr_tag_atp_id = get_current_workflow_status(db, reference_curie,
                                                           file_upload_process_atp_id, mod)
             if change_file_status is False:
-                if curr_tag_atp_id is None:
-                    data = WorkflowTagSchemaPost(
-                        workflow_tag_id=wft_tag_atp_id,
-                        mod_abbreviation=mod,
-                        reference_curie=reference_curie
-                    )
-                    create_wft(db, data)
-                elif (curr_tag_atp_id != wft_tag_atp_id and curr_tag_atp_id != file_uploaded_tag_atp_id):
+                # without a file upload tag this is the paper's first state, through the file upload
+                # -> state row, so its actions (the text conversion gate) run too (SCRUM-6845)
+                if curr_tag_atp_id not in (wft_tag_atp_id, file_uploaded_tag_atp_id):
                     transition_to_workflow_status(db, reference_curie, mod, wft_tag_atp_id)
             else:
                 # this should not happen, but just in case
@@ -935,7 +970,7 @@ def download_file(db: Session, referencefile_id: int, mod_access: ModAccess,  # 
         try:
             gz_file_path = os.path.join(temp_dir, md5sum + ".gz")
             file_path = os.path.join(temp_dir, display_name)
-            download_file_from_s3(gz_file_path, bucketname="agr-literature", s3_file_location=object_name)
+            fetch_stored_file(gz_file_path, object_name, referencefile)
             with gzip.open(gz_file_path, 'rb') as f_in, open(file_path, 'wb') as f_out:
                 shutil.copyfileobj(f_in, f_out)
             if use_in_api:
@@ -953,8 +988,39 @@ def download_file(db: Session, referencefile_id: int, mod_access: ModAccess,  # 
                                "The associated paper is not available for free access.")
 
 
+def fetch_stored_file(gz_file_path: str, object_name: str, referencefile) -> None:
+    """Download a referencefile's stored (gzipped) object from S3 to gz_file_path.
+
+    SCRUM-6855: the result of download_file_from_s3 used to be ignored, so a failed
+    download went on to open a file that did not exist and ended as an unhandled
+    500. Now 404 when S3 has no such object, and 502 when S3 could not return it:
+    any other S3 client error (access denied, throttling), a connection error, or
+    a transfer that failed part way.
+    """
+    try:
+        downloaded = download_file_from_s3(gz_file_path, bucketname="agr-literature",
+                                           s3_file_location=object_name, only_missing_is_false=True)
+    except (BotoCoreError, ClientError, Boto3Error) as exc:
+        logger.error("S3 download error for referencefile %s (%s): %s",
+                     referencefile.referencefile_id, object_name, exc)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail=f"Could not retrieve the stored file for referencefile "
+                                   f"{referencefile.referencefile_id} from storage")
+    if downloaded is False or not os.path.exists(gz_file_path):
+        logger.error("Stored file missing in S3 for referencefile %s: %s",
+                     referencefile.referencefile_id, object_name)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"The stored file for referencefile {referencefile.referencefile_id} "
+                                   f"({referencefile.display_name}.{referencefile.file_extension}, "
+                                   f"md5sum {referencefile.md5sum}) was not found in storage")
+
+
 def cleanup_temp_dir(temp_dir):
     shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+# the files a tarball left out because storage does not have them
+MISSING_FILES_HEADER = "X-Missing-Files"
 
 
 def download_additional_files_tarball(db: Session, reference_id, mod_access: ModAccess):
@@ -992,6 +1058,7 @@ def download_additional_files_tarball(db: Session, reference_id, mod_access: Mod
         tar_file_path = os.path.join(temp_dir, tar_file_name)
         staging_dir = os.path.join(temp_dir, "files")
         os.makedirs(staging_dir)
+        missing = []
         with tarfile.open(tar_file_path, "w:gz") as tar:
             for referencefile in all_referencefile_supp:
                 md5sum = referencefile.md5sum
@@ -1000,14 +1067,30 @@ def download_additional_files_tarball(db: Session, reference_id, mod_access: Mod
                 tmp_file_gz_path = os.path.join(staging_dir, md5sum + ".gz")
                 tmp_file_name = referencefile.display_name + "." + referencefile.file_extension
                 tmp_file_path = os.path.join(staging_dir, md5sum)
-                download_file_from_s3(tmp_file_gz_path, "agr-literature", object_name)
+                try:
+                    fetch_stored_file(tmp_file_gz_path, object_name, referencefile)
+                except HTTPException as exc:
+                    # SCRUM-6855: a supplement S3 does not have is left out (and
+                    # logged by fetch_stored_file) so the others still download;
+                    # S3 being unreachable (502) still fails the whole request.
+                    if exc.status_code != status.HTTP_404_NOT_FOUND:
+                        raise
+                    missing.append(tmp_file_name)
+                    continue
                 with gzip.open(tmp_file_gz_path, 'rb') as f_in, open(tmp_file_path, 'wb') as f_out:
                     shutil.copyfileobj(f_in, f_out)
                 tar.add(tmp_file_path, arcname=tmp_file_name)
                 os.remove(tmp_file_gz_path)
                 os.remove(tmp_file_path)
+        if missing and len(missing) == len(all_referencefile_supp):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"None of the additional files of {ref_curie} were found in storage")
     except BaseException:
         cleanup_temp_dir(temp_dir)
         raise
+    # SCRUM-6855 review: tell the client which files were left out, each name
+    # percent-encoded (a header is latin-1, a display name may not be) and
+    # comma-separated.
+    headers = {MISSING_FILES_HEADER: ", ".join(quote(name) for name in missing)} if missing else None
     return FileResponse(path=tar_file_path, filename=tar_file_name, media_type="application/gzip",
-                        background=BackgroundTask(cleanup_temp_dir, temp_dir))
+                        headers=headers, background=BackgroundTask(cleanup_temp_dir, temp_dir))

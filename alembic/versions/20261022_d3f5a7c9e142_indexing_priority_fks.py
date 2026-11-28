@@ -1,10 +1,11 @@
 """ateam_merge: indexing_priority predicted/curator priorities -> FK ontologyterm
 
 Revision ID: d3f5a7c9e142
-Revises: b8d2f4e6a031
+Revises: c4a1e7b93d20
 Create Date: 2026-10-22 14:00:00.000000
 
-SCRUM-6720 Phase 1, the pattern of b8d2f4e6a031 on two nullable columns:
+SCRUM-6720 Phase 1, first table (the pattern for the other ontology curie columns), on two nullable
+columns:
 
   indexing_priority.predicted_indexing_priority -> predicted_indexing_priority_id (FK, indexed)
   indexing_priority.curator_indexing_priority   -> curator_indexing_priority_id   (FK)
@@ -12,13 +13,16 @@ SCRUM-6720 Phase 1, the pattern of b8d2f4e6a031 on two nullable columns:
 Both are ATP terms. The upgrade stops, listing the values, if any non-NULL value is not an ATP term
 in ontologyterm (none on the merged test DB, 2026-10-22: 67,495 predicted, 3 curator). The two
 LIKE 'ATP:%' CHECKs go; ck_at_least_one_priority is rebuilt on the id columns. No history table.
+
+(This used to follow b8d2f4e6a031, the same change on manual_indexing_tag.curation_tag. That
+revision was removed when main's 91b69ba4ab92 dropped the table (SCRUM-6861).)
 """
 from alembic import op
 from sqlalchemy import text
 
 # revision identifiers, used by Alembic.
 revision = 'd3f5a7c9e142'
-down_revision = 'b8d2f4e6a031'
+down_revision = 'c4a1e7b93d20'
 branch_labels = None
 depends_on = None
 

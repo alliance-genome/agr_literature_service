@@ -680,9 +680,8 @@ class TestDebeziumIntegration:
         workflow_tags = list(items('workflow_tags'))
         assert workflow_tags, "no workflow tags indexed"
         assert all(str(tag.get('workflow_tag_id', '')).startswith('ATP:') for tag in workflow_tags)
-        for field, key in (('indexing_priorities', 'predicted_indexing_priority'),
-                           ('manual_indexing_tags', 'curation_tag')):
-            assert all(str(item.get(key)).startswith('ATP:') for item in items(field) if item.get(key)), field
+        priorities = [item.get('predicted_indexing_priority') for item in items('indexing_priorities')]
+        assert all(str(curie).startswith('ATP:') for curie in priorities if curie), 'indexing_priorities'
 
     @pytest.mark.debezium
     @pytest.mark.webtest

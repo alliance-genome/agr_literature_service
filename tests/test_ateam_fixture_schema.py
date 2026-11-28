@@ -47,7 +47,9 @@ def test_fixture_tables_hold_the_test_hierarchy(db):  # noqa: F811
     parent_of_file_needed = set(db.execute(text(
         "SELECT a.curie FROM ontologytermclosure c JOIN ontologyterm d ON d.id = c.closuresubject_id "
         "JOIN ontologyterm a ON a.id = c.closureobject_id WHERE d.curie = 'ATP:0000141' AND c.distance = 1")).scalars())
-    assert parent_of_file_needed == {'ATP:0000140', 'ATP:fileupload'}
+    # one parent since SCRUM-6845 took it out from under the made-up ATP:fileupload; several parents
+    # are covered by test_closure_rows_keep_every_parent_at_shortest_distance
+    assert parent_of_file_needed == {'ATP:0000140'}
     assert db.execute(text("SELECT name, ontologytermtype FROM ontologyterm WHERE curie = 'ATP:0000141'")).one() == \
         ('file needed', 'ATPTerm')
     assert db.execute(text("SELECT ontologytermtype FROM ontologyterm WHERE curie = 'NCBITaxon:6239'")).scalar() == \
@@ -59,7 +61,7 @@ def test_fixture_tables_hold_the_test_hierarchy(db):  # noqa: F811
 
 def test_guard_refuses_a_database_without_the_ateam_tables(db):  # noqa: F811
     guard = _guard_revision()
-    assert guard.down_revision == '039dbc7de1ef'  # main's head: SCRUM-6761, id columns to bigint
+    assert guard.down_revision == '9c40d77181c9'  # main's head: person_xref lower(curie) index
     # the test database has the fixture tables but no renamed A-team person / reference
     assert guard.missing_ateam_tables(db.connection()) == ['ateam_reference', 'ateam_person']
 
