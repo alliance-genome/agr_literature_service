@@ -627,6 +627,17 @@ def no_genetic_data_workflow_state(db: Session, curie_or_reference_id: str,
         WorkflowTagModel.curation_tag == NO_GENETIC_DATA_CURATION_TAG).first() is not None
 
 
+def no_genetic_data_workflow_tag_target(db: Session, reference_workflow_tag_id: int) -> Optional[Tuple[str, str]]:
+    """SCRUM-7000: the (reference curie, MOD) of a workflow tag about to be PATCHed, when its MOD is
+    in NO_GENETIC_DATA_WFT_MODS; None otherwise, also for an unknown id (the PATCH reports the 404)."""
+    row = db.query(ReferenceModel.curie, ModModel.abbreviation).select_from(WorkflowTagModel).join(
+        ReferenceModel, WorkflowTagModel.reference_id == ReferenceModel.reference_id).join(
+        ModModel, WorkflowTagModel.mod_id == ModModel.mod_id).filter(
+        WorkflowTagModel.reference_workflow_tag_id == reference_workflow_tag_id,
+        ModModel.abbreviation.in_(NO_GENETIC_DATA_WFT_MODS)).one_or_none()
+    return (row.curie, row.abbreviation) if row else None
+
+
 def _curator_genetic_data_verdicts(db: Session, reference_id: int, mod_abbreviation: str):
     """Every curator's topic-level "genetic data" verdict on the MOD's curator source."""
     return db.query(TopicEntityTagModel).join(
@@ -654,8 +665,8 @@ def sync_no_genetic_data_verdict(db: Session, curie_or_reference_id: str, mod_ab
       like SCRUM-6672), with a warning when a curator "no genetic data" verdict exists.
 
     Runs after the workflow change was committed and never fails it: an error is logged and
-    reported as a fixed warning, without the exception's text. The verdict's own SCRUM-6672 trigger finds the workflow tag already
-    set, so the two never trigger each other."""
+    reported as a fixed warning, without the exception's text. The verdict's own SCRUM-6672
+    trigger finds the workflow tag already set, so the two never trigger each other."""
     if was_set is None:
         return []
     now_set = no_genetic_data_workflow_state(db, curie_or_reference_id, mod_abbreviation)

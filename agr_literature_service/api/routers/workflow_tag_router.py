@@ -69,12 +69,11 @@ async def patch(
     updates = request.model_dump(exclude_unset=True)
     # SCRUM-7000: a curator setting the curation tag "no genetic data" on "won't manually index"
     # records their "no genetic data" verdict; ``warnings`` reports a conflicting verdict.
-    before = workflow_tag_crud.show(db, reference_workflow_tag_id)
-    was_set = topic_entity_tag_crud.no_genetic_data_workflow_state(db, before["reference_curie"],
-                                                                   before["mod_abbreviation"])
+    # Only looked up for the MODs it applies to (FB).
+    target = topic_entity_tag_crud.no_genetic_data_workflow_tag_target(db, reference_workflow_tag_id)
+    was_set = topic_entity_tag_crud.no_genetic_data_workflow_state(db, *target) if target else None
     workflow_tag_crud.patch(db, reference_workflow_tag_id, updates)
-    warnings = topic_entity_tag_crud.sync_no_genetic_data_verdict(db, before["reference_curie"],
-                                                                  before["mod_abbreviation"], was_set)
+    warnings = topic_entity_tag_crud.sync_no_genetic_data_verdict(db, *target, was_set) if target else []
     return {**workflow_tag_crud.show(db, reference_workflow_tag_id), "warnings": warnings}
 
 
