@@ -4,14 +4,14 @@ from sqlalchemy.orm import Session
 from typing import Optional, Dict, Any
 
 from agr_literature_service.api import database
-from agr_literature_service.api.crud import workflow_diagram_triggers, workflow_tag_crud
+from agr_literature_service.api.crud import topic_entity_tag_crud, workflow_diagram_triggers, workflow_tag_crud
 from agr_literature_service.api.schemas import (
     WorkflowTagSchemaShow,
     WorkflowTagSchemaUpdate,
     WorkflowTagSchemaPost,
 )
 from agr_literature_service.api.schemas.workflow_tag_schemas import WorkflowTagSchemaMerge, \
-    WorkflowTransitionSchemaPost
+    WorkflowTagSchemaPatchResponse, WorkflowTransitionSchemaPost
 from agr_literature_service.api.user import set_global_user_from_cognito
 from agr_literature_service.api.auth import get_authenticated_user
 from agr_literature_service.api.crud.ateam_db_helpers import atp_get_name
@@ -57,7 +57,7 @@ def destroy(
 @router.patch(
     "/{reference_workflow_tag_id}",
     status_code=status.HTTP_200_OK,
-    response_model=WorkflowTagSchemaShow,
+    response_model=WorkflowTagSchemaPatchResponse,
 )
 async def patch(
     reference_workflow_tag_id: int,
@@ -67,8 +67,15 @@ async def patch(
 ):
     set_global_user_from_cognito(db, user)
     updates = request.model_dump(exclude_unset=True)
+    # SCRUM-7000: a curator setting the curation tag "no genetic data" on "won't manually index"
+    # records their "no genetic data" verdict; ``warnings`` reports a conflicting verdict.
+    before = workflow_tag_crud.show(db, reference_workflow_tag_id)
+    was_set = topic_entity_tag_crud.no_genetic_data_workflow_state(db, before["reference_curie"],
+                                                                   before["mod_abbreviation"])
     workflow_tag_crud.patch(db, reference_workflow_tag_id, updates)
-    return workflow_tag_crud.show(db, reference_workflow_tag_id)
+    warnings = topic_entity_tag_crud.sync_no_genetic_data_verdict(db, before["reference_curie"],
+                                                                  before["mod_abbreviation"], was_set)
+    return {**workflow_tag_crud.show(db, reference_workflow_tag_id), "warnings": warnings}
 
 
 @router.post(
@@ -195,8 +202,14 @@ def transition_to_workflow_status(
     user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
     db: Session = db_session,
 ):
+    """Returns {"warnings": [...]}: SCRUM-7000 conflicts between a curator's manual indexing change
+    and the curator "no genetic data" verdict, for the curator to resolve."""
     set_global_user_from_cognito(db, user)
-    return workflow_tag_crud.transition_to_workflow_status(
+    # SCRUM-7000: only a curator's change (manual) keeps the "no genetic data" verdict in step.
+    was_set = topic_entity_tag_crud.no_genetic_data_workflow_state(
+        db, request.curie_or_reference_id, request.mod_abbreviation) if request.transition_type == "manual" \
+        else None
+    workflow_tag_crud.transition_to_workflow_status(
         db=db,
         curie_or_reference_id=request.curie_or_reference_id,
         mod_abbreviation=request.mod_abbreviation,
@@ -205,6 +218,8 @@ def transition_to_workflow_status(
         curation_tag=request.curation_tag,
         note=request.note,
     )
+    return {"warnings": topic_entity_tag_crud.sync_no_genetic_data_verdict(
+        db, request.curie_or_reference_id, request.mod_abbreviation, was_set)}
 
 
 @router.get(

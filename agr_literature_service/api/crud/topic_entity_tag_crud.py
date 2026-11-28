@@ -34,7 +34,7 @@ from agr_literature_service.api.models import (
 from agr_literature_service.api.models.ml_model_model import MLModel
 from agr_literature_service.api.models.topic_entity_tag_model import topic_entity_tag_validation
 from agr_literature_service.api.crud.workflow_tag_crud import get_current_workflow_status, \
-    transition_to_workflow_status
+    transition_to_workflow_status, normalize_reference_identifier
 from agr_literature_service.api.models.audited_model import (
     audited_columns_sql,
     get_default_user_value,
@@ -591,6 +591,95 @@ def add_no_genetic_data_workflow_tag(db: Session, tag: TopicEntityTagModel) -> N
         logger.warning(f"SCRUM-6672: reference {reference_id} not set to {WONT_MANUALLY_INDEX_ATP} for "
                        f"{mod_abbreviation} after a 'no genetic data' verdict: {reason}",
                        exc_info=not isinstance(e, HTTPException))
+
+
+NO_GENETIC_DATA_CONFLICT_HAS_DATA = (
+    "Conflict: this paper has a curator 'has genetic data' topic tag ({topic}), so no 'no genetic data' "
+    "topic tag was added. Fix the topic tag, or check the workflow change.")
+NO_GENETIC_DATA_CONFLICT_STILL_NO_DATA = (
+    "Conflict: this paper still has a curator 'no genetic data' topic tag ({topic} negated), but its "
+    "manual indexing status is no longer 'won't manually index' with curation tag 'no genetic data'. "
+    "Fix the topic tag, or check the workflow change.")
+
+
+def no_genetic_data_workflow_state(db: Session, curie_or_reference_id: str,
+                                   mod_abbreviation: str) -> Optional[bool]:
+    """SCRUM-7000: whether the paper's manual indexing status for the MOD is "won't manually index"
+    with the curation tag "no genetic data". None when the MOD is not in NO_GENETIC_DATA_WFT_MODS
+    or the reference or MOD is unknown (the workflow call itself then reports that)."""
+    if mod_abbreviation not in NO_GENETIC_DATA_WFT_MODS:
+        return None
+    try:
+        reference_id = get_reference_id_from_curie_or_id(
+            db, normalize_reference_identifier(db, curie_or_reference_id))
+    except HTTPException:
+        return None
+    mod = db.query(ModModel).filter(ModModel.abbreviation == mod_abbreviation).one_or_none()
+    if mod is None:
+        return None
+    return db.query(WorkflowTagModel.reference_workflow_tag_id).filter(
+        WorkflowTagModel.reference_id == reference_id,
+        WorkflowTagModel.mod_id == mod.mod_id,
+        WorkflowTagModel.workflow_tag_id == WONT_MANUALLY_INDEX_ATP,
+        WorkflowTagModel.curation_tag == NO_GENETIC_DATA_CURATION_TAG).first() is not None
+
+
+def _curator_genetic_data_verdicts(db: Session, reference_id: int, mod_abbreviation: str):
+    """Every curator's topic-level "genetic data" verdict on the MOD's curator source."""
+    return db.query(TopicEntityTagModel).join(
+        TagSourceModel, TopicEntityTagModel.tag_source_id == TagSourceModel.tag_source_id).join(
+        ModModel, TagSourceModel.secondary_data_provider_id == ModModel.mod_id).filter(
+        TopicEntityTagModel.reference_id == reference_id,
+        func.upper(TopicEntityTagModel.topic) == NO_GENETIC_DATA_TOPIC,
+        TopicEntityTagModel.entity.is_(None),
+        TagSourceModel.source_evidence_assertion == CURATOR_VALIDATION_SOURCE_EVIDENCE_ASSERTION,
+        TagSourceModel.source_method == CURATOR_VALIDATION_SOURCE_METHOD,
+        ModModel.abbreviation == mod_abbreviation).all()
+
+
+def sync_no_genetic_data_verdict(db: Session, curie_or_reference_id: str, mod_abbreviation: str,
+                                 was_set: Optional[bool]) -> List[str]:
+    """SCRUM-7000, the reverse of SCRUM-6672: after a curator's workflow change, keep the curator
+    "no genetic data" verdict in step with the manual indexing status. ``was_set`` is
+    no_genetic_data_workflow_state before the change. Returns warnings for the curator.
+
+    - The change set "won't manually index" + curation tag "no genetic data": the current user's
+      "no genetic data" verdict is recorded (validate_topic), unless a curator already has one. A
+      curator "has genetic data" verdict is a conflict: nothing is added and a warning is returned,
+      so the curator can fix the verdict or the workflow change (FlyBase's choice).
+    - The change took the paper away from that state: the verdict is left alone (only ever adds,
+      like SCRUM-6672), with a warning when a curator "no genetic data" verdict exists.
+
+    Runs after the workflow change was committed and never fails it: an error is logged and
+    reported as a warning. The verdict's own SCRUM-6672 trigger finds the workflow tag already
+    set, so the two never trigger each other."""
+    if was_set is None:
+        return []
+    now_set = no_genetic_data_workflow_state(db, curie_or_reference_id, mod_abbreviation)
+    if now_set is None or now_set == was_set:
+        return []
+    try:
+        reference_id = get_reference_id_from_curie_or_id(
+            db, normalize_reference_identifier(db, curie_or_reference_id))
+        verdicts = _curator_genetic_data_verdicts(db, reference_id, mod_abbreviation)
+        has_no_data = any(verdict.negated for verdict in verdicts)
+        if not now_set:
+            return [NO_GENETIC_DATA_CONFLICT_STILL_NO_DATA.format(topic=NO_GENETIC_DATA_TOPIC)] \
+                if has_no_data else []
+        if any(not verdict.negated for verdict in verdicts):
+            return [NO_GENETIC_DATA_CONFLICT_HAS_DATA.format(topic=NO_GENETIC_DATA_TOPIC)]
+        if not has_no_data:
+            reference_curie = db.query(ReferenceModel.curie).filter(
+                ReferenceModel.reference_id == reference_id).scalar()
+            validate_topic(db, reference_curie, NO_GENETIC_DATA_TOPIC, mod_abbreviation, negated=True)
+        return []
+    except Exception as e:
+        db.rollback()
+        reason = e.detail if isinstance(e, HTTPException) else f"{type(e).__name__}: {e}"
+        logger.warning(f"SCRUM-7000: 'no genetic data' topic tag not added for {curie_or_reference_id} "
+                       f"({mod_abbreviation}) after a workflow change: {reason}",
+                       exc_info=not isinstance(e, HTTPException))
+        return [f"The workflow change was saved, but the 'no genetic data' topic tag could not be added: {reason}"]
 
 
 def add_paper_to_mod_if_not_already(db: Session, reference_curie, reference_id, mod_abbreviation, mod_id,
