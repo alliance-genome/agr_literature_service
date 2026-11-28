@@ -596,6 +596,9 @@ def add_no_genetic_data_workflow_tag(db: Session, tag: TopicEntityTagModel) -> N
 NO_GENETIC_DATA_CONFLICT_HAS_DATA = (
     "Conflict: this paper has a curator 'has genetic data' topic tag ({topic}), so no 'no genetic data' "
     "topic tag was added. Fix the topic tag, or check the workflow change.")
+NO_GENETIC_DATA_VERDICT_NOT_ADDED = (
+    "The workflow change was saved, but the 'no genetic data' topic tag could not be added. Please add it "
+    "in the topic tags, or report it (the server log has the details under SCRUM-7000).")
 NO_GENETIC_DATA_CONFLICT_STILL_NO_DATA = (
     "Conflict: this paper still has a curator 'no genetic data' topic tag ({topic} negated), but its "
     "manual indexing status is no longer 'won't manually index' with curation tag 'no genetic data'. "
@@ -651,7 +654,7 @@ def sync_no_genetic_data_verdict(db: Session, curie_or_reference_id: str, mod_ab
       like SCRUM-6672), with a warning when a curator "no genetic data" verdict exists.
 
     Runs after the workflow change was committed and never fails it: an error is logged and
-    reported as a warning. The verdict's own SCRUM-6672 trigger finds the workflow tag already
+    reported as a fixed warning, without the exception's text. The verdict's own SCRUM-6672 trigger finds the workflow tag already
     set, so the two never trigger each other."""
     if was_set is None:
         return []
@@ -679,7 +682,8 @@ def sync_no_genetic_data_verdict(db: Session, curie_or_reference_id: str, mod_ab
         logger.warning(f"SCRUM-7000: 'no genetic data' topic tag not added for {curie_or_reference_id} "
                        f"({mod_abbreviation}) after a workflow change: {reason}",
                        exc_info=not isinstance(e, HTTPException))
-        return [f"The workflow change was saved, but the 'no genetic data' topic tag could not be added: {reason}"]
+        # A fixed message: the exception's text can carry internals and stays in the log.
+        return [NO_GENETIC_DATA_VERDICT_NOT_ADDED]
 
 
 def add_paper_to_mod_if_not_already(db: Session, reference_curie, reference_id, mod_abbreviation, mod_id,

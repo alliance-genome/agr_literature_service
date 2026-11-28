@@ -170,9 +170,12 @@ class TestNoGeneticDataReverseTrigger:
         db, mods, ref = fb_ref  # noqa
         with TestClient(app) as client, \
                 patch("agr_literature_service.api.crud.topic_entity_tag_crud.validate_topic",
-                      side_effect=RuntimeError("boom")):
+                      side_effect=RuntimeError("boom: internal detail")), \
+                patch.object(tet_crud.logger, "warning") as log_warning:
             warnings = _transition(client, auth_headers, "FB", MI_WONT, NO_GENETIC_DATA)
-        assert len(warnings) == 1 and "RuntimeError: boom" in warnings[0]
+        # The curator gets a fixed message; the exception's text only goes to the log
+        assert warnings == [tet_crud.NO_GENETIC_DATA_VERDICT_NOT_ADDED]
+        assert "RuntimeError: boom: internal detail" in log_warning.call_args.args[0]
         mi_tag = _mi_tag(db, ref, mods["FB"])
         assert (mi_tag.workflow_tag_id, mi_tag.curation_tag) == (MI_WONT, NO_GENETIC_DATA)
         assert _verdicts(db, ref, mods["FB"]) == []
