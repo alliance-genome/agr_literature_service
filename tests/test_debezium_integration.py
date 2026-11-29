@@ -675,7 +675,8 @@ class TestDebeziumIntegration:
         assert all(tag.get('entity_type') == 'ATP:0000005' for tag in tags)
         assert all(tag.get('species') == 'NCBITaxon:10090' for tag in tags)
         assert all(tag.get('data_novelty') == 'ATP:0000334' for tag in tags)
-        assert all(tag.get('data_context') == 'ATP:0000325' for tag in tags)
+        # the factory writes ATP:0000405 experimental data since SCRUM-6815
+        assert all(tag.get('data_context') == 'ATP:0000405' for tag in tags)
         assert all(tag.get('source_evidence_assertion') for tag in tags)
         workflow_tags = list(items('workflow_tags'))
         assert workflow_tags, "no workflow tags indexed"

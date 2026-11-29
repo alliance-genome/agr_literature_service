@@ -48,7 +48,7 @@ from agr_literature_service.api.models.curation_status_source_association_model 
 # Every ontology curie the factory below writes (SCRUM-6720: they must exist in ontologyterm)
 MOCK_ATP_TERMS = ("ATP:0000000", "ATP:0000002", "ATP:0000005", "ATP:0000009", "ATP:0000101", "ATP:0000102",
                   "ATP:0000103", "ATP:0000104", "ATP:0000105", "ATP:0000106", "ATP:0000107", "ATP:0000201",
-                  "ATP:0000202", "ATP:0000237", "ATP:0000238", "ATP:0000239", "ATP:0000325", "ATP:0000334")
+                  "ATP:0000202", "ATP:0000237", "ATP:0000238", "ATP:0000239", "ATP:0000334", "ATP:0000405")
 MOCK_TAXON_TERMS = ("NCBITaxon:10090", "NCBITaxon:6239", "NCBITaxon:7227", "NCBITaxon:559292", "NCBITaxon:10116",
                     "NCBITaxon:7955", "NCBITaxon:8355")
 # the tag sources' source_evidence_assertion values (labels, not curies; registered as ECO terms)
