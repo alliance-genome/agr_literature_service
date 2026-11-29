@@ -61,6 +61,19 @@ def test_good_dump_uploads_to_last_week_and_latest(in_tmp):
     assert list(in_tmp.iterdir()) == [], "the local file is removed after the upload"
 
 
+def test_failed_upload_fails_the_job(in_tmp):
+    """upload_file_to_s3 returns False on a ClientError instead of raising; that must not pass as OK."""
+    def upload(local, bucket, key, storage_class="STANDARD"):
+        return not key.startswith("prod/database_dump/latest/")
+
+    with patch.object(dd.subprocess, "run", _fake_pg_dump(0, content=b"PGDMP...")), \
+            patch.object(dd, "upload_file_to_s3", side_effect=upload) as uploads:
+        with pytest.raises(dd.DumpUploadError, match="s3://agr-literature/prod/database_dump/latest/literature_latest.sql"):
+            dd.dump_database("cron")
+    assert uploads.call_count >= 2, "every upload is still tried"
+    assert list(in_tmp.iterdir()) == [], "the local file is removed"
+
+
 def test_password_is_passed_in_the_environment_not_the_command(in_tmp):
     seen = {}
 
@@ -100,7 +113,7 @@ def test_cron_failure_record_carries_the_pg_dump_reason(run_wrapper, tmp_path): 
     work = tmp_path / "work"
     work.mkdir()
     env = dict(ENV, PATH=f"{fake_bin}:/usr/bin:/bin:/usr/local/bin", PYTHONPATH=str(REPO),
-               XML_PATH=str(tmp_path / "xml") + "/", HOME=str(tmp_path))
+               XML_PATH=str(tmp_path / "xml") + "/")
     _proc, _out, err, _log_dir = run_wrapper(
         ["dump_prod_database", "bash", "-c",
          f"cd {work} && {sys.executable} -m agr_literature_service.lit_processing.data_export.dump_database -t cron"],

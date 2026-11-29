@@ -26,6 +26,10 @@ class DumpFailedError(RuntimeError):
     """pg_dump did not produce a usable dump; nothing is uploaded."""
 
 
+class DumpUploadError(RuntimeError):
+    """The dump was good but at least one S3 upload failed (upload_file_to_s3 returned False)."""
+
+
 def run_pg_dump(file_name: str) -> None:
     """Dump PSQL_DATABASE to file_name (custom format), or raise DumpFailedError.
 
@@ -66,23 +70,32 @@ def dump_database(dump_type="ondemand"):  # noqa: C901
             os.remove(file_name)
         raise
     if dump_type == 'cron' and env_state == 'prod':
+        # upload_file_to_s3 logs a ClientError and returns False rather than raising; every
+        # upload is tried, and any that failed fail the job (stale dumps must not look like OK)
+        failed = []
         s3_filename = lastweek_bucket + file_name
-        upload_file_to_s3(file_name, s3_bucket, s3_filename)
+        if not upload_file_to_s3(file_name, s3_bucket, s3_filename):
+            failed.append(s3_filename)
         # upload to latest bucket (overwrites previous latest)
         latest_file_name = database + "_latest.sql"
         s3_filename_latest = latest_bucket + latest_file_name
-        upload_file_to_s3(file_name, s3_bucket, s3_filename_latest)
+        if not upload_file_to_s3(file_name, s3_bucket, s3_filename_latest):
+            failed.append(s3_filename_latest)
         # upload file to monthly bucket if it is first day of the month
         todayDate = date.today()
         if todayDate.day == 1:
             s3_filename_monthly = monthly_bucket + file_name
-            upload_file_to_s3(file_name, s3_bucket, s3_filename_monthly, 'GLACIER_IR')
+            if not upload_file_to_s3(file_name, s3_bucket, s3_filename_monthly, 'GLACIER_IR'):
+                failed.append(s3_filename_monthly)
         # delete local file after upload to s3
         try:
             os.remove(file_name)
         except OSError:
             log.info("fail to delete local file")
-            return False
+            if not failed:
+                return False
+        if failed:
+            raise DumpUploadError(f"S3 upload failed for s3://{s3_bucket}/" + f", s3://{s3_bucket}/".join(failed))
     return True
 
 
@@ -94,9 +107,10 @@ if __name__ == "__main__":
     args = vars(parser.parse_args())
     try:
         dump_database(args['type'])
-    except DumpFailedError as e:
+    except (DumpFailedError, DumpUploadError) as e:
         # One line on stderr, starting with the exception name: run_cron_job.sh's last_error()
         # only takes a line that starts with "<Name>Error:" (or a logged ERROR), and puts its first
         # 200 characters in the job's ABC-JOB-FAILED record, so the reason comes first.
-        print(f"DumpFailedError: {e} (nothing uploaded)", file=sys.stderr)
+        note = " (nothing uploaded)" if isinstance(e, DumpFailedError) else ""
+        print(f"{type(e).__name__}: {e}{note}", file=sys.stderr)
         sys.exit(1)
