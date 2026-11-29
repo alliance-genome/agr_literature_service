@@ -1,10 +1,14 @@
 import argparse
 import logging
-from os import environ
-from dotenv import load_dotenv
-from agr_literature_service.lit_processing.utils.s3_utils import upload_file_to_s3
-from datetime import datetime, date
 import os
+import subprocess
+import sys
+from datetime import datetime, date
+from os import environ
+
+from dotenv import load_dotenv
+
+from agr_literature_service.lit_processing.utils.s3_utils import upload_file_to_s3
 
 logging.basicConfig(format='%(message)s')
 log = logging.getLogger(__name__)
@@ -18,20 +22,46 @@ monthly_bucket = sub_bucket + 'monthly_archive/'
 ondemand_bucket = sub_bucket + 'ondemand/'
 
 
+class DumpFailedError(RuntimeError):
+    """pg_dump did not produce a usable dump; nothing is uploaded."""
+
+
+def run_pg_dump(file_name: str) -> None:
+    """Dump PSQL_DATABASE to file_name (custom format), or raise DumpFailedError.
+
+    The password goes in the environment, not on the command line. A failed pg_dump used to
+    leave an empty file that was uploaded over prod/database_dump/latest/ as if it were a dump,
+    and the job still exited 0: from 2026-11 the RDS server was PostgreSQL 18 and the image's
+    pg_dump 17 refused to dump it ("server version mismatch") every night without an alert.
+    """
+    cmd = ["pg_dump", "-Fc", "--clean",
+           "-h", environ.get('PSQL_HOST', ""), "-p", environ.get('PSQL_PORT', ""),
+           "-U", environ.get('PSQL_USERNAME', ""), "-f", file_name, environ.get('PSQL_DATABASE', "")]
+    env = dict(environ, PGPASSWORD=environ.get('PSQL_PASSWORD', ""))
+    result = subprocess.run(cmd, env=env, stderr=subprocess.PIPE, text=True)
+    if result.returncode != 0:
+        raise DumpFailedError(f"pg_dump exited with {result.returncode}: {result.stderr.strip()}")
+    size = os.path.getsize(file_name) if os.path.exists(file_name) else 0
+    if size == 0:
+        raise DumpFailedError(f"pg_dump exited 0 but {file_name} is empty")
+    log.info(f"pg_dump wrote {file_name} ({size} bytes)")
+
+
 def dump_database(dump_type="ondemand"):  # noqa: C901
     env_state = environ.get('ENV_STATE', "")
     if dump_type == 'cron' and env_state != 'prod':
         log.info("dump for production database only")
         return False
     database = environ.get('PSQL_DATABASE', "")
-    host = environ.get('PSQL_HOST', "")
-    username = environ.get('PSQL_USERNAME', "")
-    password = environ.get('PSQL_PASSWORD', "")
-    port = environ.get('PSQL_PORT', "")
     now = datetime.now()  # current date and time
     file_name = database + "_" + now.strftime("%Y-%m-%d-%H-%M-%S") + ".sql"
-    cmd = "PGPASSWORD=" + password + " pg_dump -Fc --clean -h " + host + " -p " + port + " -U " + username + " " + database + "   > " + file_name
-    os.system(cmd)
+    try:
+        run_pg_dump(file_name)
+    except DumpFailedError:
+        # leave the previous dumps in S3 alone; the partial file is of no use
+        if os.path.exists(file_name):
+            os.remove(file_name)
+        raise
     if dump_type == 'cron' and env_state == 'prod':
         s3_filename = lastweek_bucket + file_name
         upload_file_to_s3(file_name, s3_bucket, s3_filename)
@@ -59,4 +89,9 @@ if __name__ == "__main__":
     parser.add_argument('-t', '--type', action='store', type=str, help="either cron or ondemand dump",
                         choices=['cron', 'ondemand'], required=True)
     args = vars(parser.parse_args())
-    dump_database(args['type'])
+    try:
+        dump_database(args['type'])
+    except DumpFailedError as e:
+        # one line on stderr: run_cron_job.sh reports the job as ABC-JOB-FAILED with it
+        print(f"Database dump failed, nothing uploaded: {e}", file=sys.stderr)
+        sys.exit(1)
