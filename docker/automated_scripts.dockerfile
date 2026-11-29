@@ -41,7 +41,7 @@ RUN apt-get update -y && \
 RUN sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/postgres.list' && \
     wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | tee /etc/apt/trusted.gpg.d/postgresql.asc > /dev/null && \
     apt-get update -y && \
-    apt-get install -y postgresql-client-17
+    apt-get install -y postgresql-client-18
 
 # Copy requirements and install Python dependencies
 RUN pip3 install --upgrade pip && \
