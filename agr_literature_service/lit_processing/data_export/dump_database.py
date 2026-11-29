@@ -6,6 +6,8 @@ import sys
 from datetime import datetime, date
 from os import environ
 
+from boto3.exceptions import S3UploadFailedError  # type: ignore
+from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
 from dotenv import load_dotenv
 
 from agr_literature_service.lit_processing.utils.s3_utils import upload_file_to_s3
@@ -54,6 +56,30 @@ def run_pg_dump(file_name: str) -> None:
     log.info(f"pg_dump wrote {file_name} ({size} bytes)")
 
 
+def _upload(file_name: str, key: str, storage_class: str = 'STANDARD') -> bool:
+    """upload_file_to_s3, with a raised upload error counted as a failure like a False return.
+
+    upload_file_to_s3 only catches ClientError, but boto3's upload_file re-raises a ClientError
+    (AccessDenied, expired credentials) as S3UploadFailedError, which is not one, and missing
+    credentials or an unreachable endpoint raise BotoCoreError. Caught here, not in s3_utils,
+    which has other callers.
+    """
+    try:
+        return bool(upload_file_to_s3(file_name, s3_bucket, key, storage_class))
+    except (S3UploadFailedError, BotoCoreError, ClientError) as e:
+        log.error(f"upload to s3://{s3_bucket}/{key} failed: {e}")
+        return False
+
+
+def _remove(file_name: str) -> bool:
+    try:
+        os.remove(file_name)
+    except OSError:
+        log.info("fail to delete local file")
+        return False
+    return True
+
+
 def dump_database(dump_type="ondemand"):  # noqa: C901
     env_state = environ.get('ENV_STATE', "")
     if dump_type == 'cron' and env_state != 'prod':
@@ -70,32 +96,32 @@ def dump_database(dump_type="ondemand"):  # noqa: C901
             os.remove(file_name)
         raise
     if dump_type == 'cron' and env_state == 'prod':
-        # upload_file_to_s3 logs a ClientError and returns False rather than raising; every
-        # upload is tried, and any that failed fail the job (stale dumps must not look like OK)
+        # every upload is tried, and any that failed fail the job (stale dumps must not look like
+        # OK); the local file goes whatever happens, or a failing upload leaves a full prod dump
+        # on the disk every night
         failed = []
-        s3_filename = lastweek_bucket + file_name
-        if not upload_file_to_s3(file_name, s3_bucket, s3_filename):
-            failed.append(s3_filename)
-        # upload to latest bucket (overwrites previous latest)
-        latest_file_name = database + "_latest.sql"
-        s3_filename_latest = latest_bucket + latest_file_name
-        if not upload_file_to_s3(file_name, s3_bucket, s3_filename_latest):
-            failed.append(s3_filename_latest)
-        # upload file to monthly bucket if it is first day of the month
-        todayDate = date.today()
-        if todayDate.day == 1:
-            s3_filename_monthly = monthly_bucket + file_name
-            if not upload_file_to_s3(file_name, s3_bucket, s3_filename_monthly, 'GLACIER_IR'):
-                failed.append(s3_filename_monthly)
-        # delete local file after upload to s3
         try:
-            os.remove(file_name)
-        except OSError:
-            log.info("fail to delete local file")
-            if not failed:
-                return False
+            s3_filename = lastweek_bucket + file_name
+            if not _upload(file_name, s3_filename):
+                failed.append(s3_filename)
+            # upload to latest bucket (overwrites previous latest)
+            latest_file_name = database + "_latest.sql"
+            s3_filename_latest = latest_bucket + latest_file_name
+            if not _upload(file_name, s3_filename_latest):
+                failed.append(s3_filename_latest)
+            # upload file to monthly bucket if it is first day of the month
+            todayDate = date.today()
+            if todayDate.day == 1:
+                s3_filename_monthly = monthly_bucket + file_name
+                if not _upload(file_name, s3_filename_monthly, 'GLACIER_IR'):
+                    failed.append(s3_filename_monthly)
+        finally:
+            # delete local file after upload to s3
+            removed = _remove(file_name)
         if failed:
             raise DumpUploadError(f"S3 upload failed for s3://{s3_bucket}/" + f", s3://{s3_bucket}/".join(failed))
+        if not removed:
+            return False
     return True
 
 

@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from boto3.exceptions import S3UploadFailedError  # type: ignore
+from botocore.exceptions import NoCredentialsError  # type: ignore
 
 from agr_literature_service.lit_processing.data_export import dump_database as dd
 from ...test_run_cron_job import run_wrapper  # noqa: F401
@@ -71,6 +73,26 @@ def test_failed_upload_fails_the_job(in_tmp):
         with pytest.raises(dd.DumpUploadError, match="s3://agr-literature/prod/database_dump/latest/literature_latest.sql"):
             dd.dump_database("cron")
     assert uploads.call_count >= 2, "every upload is still tried"
+    assert list(in_tmp.iterdir()) == [], "the local file is removed"
+
+
+@pytest.mark.parametrize("error", [
+    S3UploadFailedError("Failed to upload x to agr-literature/y: An error occurred (AccessDenied)"),
+    NoCredentialsError()])
+def test_raised_upload_error_fails_the_job_after_every_upload(in_tmp, error):
+    """What boto3 really does on AccessDenied or missing credentials: upload_file raises (it does
+    not return False), and the dump must still be removed and the other uploads tried."""
+    def upload(local, bucket, key, storage_class="STANDARD"):
+        if key.startswith("prod/database_dump/last_week/"):
+            raise error
+        return True
+
+    with patch.object(dd.subprocess, "run", _fake_pg_dump(0, content=b"PGDMP...")), \
+            patch.object(dd, "upload_file_to_s3", side_effect=upload) as uploads:
+        with pytest.raises(dd.DumpUploadError, match="s3://agr-literature/prod/database_dump/last_week/literature_"):
+            dd.dump_database("cron")
+    keys = [call.args[2] for call in uploads.call_args_list]
+    assert "prod/database_dump/latest/literature_latest.sql" in keys, "latest/ is still tried"
     assert list(in_tmp.iterdir()) == [], "the local file is removed"
 
 
