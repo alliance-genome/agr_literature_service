@@ -40,7 +40,10 @@ def run_pg_dump(file_name: str) -> None:
     env = dict(environ, PGPASSWORD=environ.get('PSQL_PASSWORD', ""))
     result = subprocess.run(cmd, env=env, stderr=subprocess.PIPE, text=True)
     if result.returncode != 0:
-        raise DumpFailedError(f"pg_dump exited with {result.returncode}: {result.stderr.strip()}")
+        # pg_dump writes several lines ("error: ...", then "detail: ..."); keep them on one, so the
+        # run_cron_job.sh failure record can carry the whole reason as last_error
+        reason = " | ".join(line.strip() for line in result.stderr.splitlines() if line.strip())
+        raise DumpFailedError(f"pg_dump exited with {result.returncode}: {reason}")
     size = os.path.getsize(file_name) if os.path.exists(file_name) else 0
     if size == 0:
         raise DumpFailedError(f"pg_dump exited 0 but {file_name} is empty")
@@ -92,6 +95,8 @@ if __name__ == "__main__":
     try:
         dump_database(args['type'])
     except DumpFailedError as e:
-        # one line on stderr: run_cron_job.sh reports the job as ABC-JOB-FAILED with it
-        print(f"Database dump failed, nothing uploaded: {e}", file=sys.stderr)
+        # One line on stderr, starting with the exception name: run_cron_job.sh's last_error()
+        # only takes a line that starts with "<Name>Error:" (or a logged ERROR), and puts its first
+        # 200 characters in the job's ABC-JOB-FAILED record, so the reason comes first.
+        print(f"DumpFailedError: {e} (nothing uploaded)", file=sys.stderr)
         sys.exit(1)

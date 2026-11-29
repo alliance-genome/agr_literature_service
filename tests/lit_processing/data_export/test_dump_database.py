@@ -1,11 +1,14 @@
 """dump_database: a failed pg_dump uploads nothing and fails the job."""
 import secrets
 import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from agr_literature_service.lit_processing.data_export import dump_database as dd
+from ...test_run_cron_job import run_wrapper  # noqa: F401
 
 # made up per run, so no credential-like literal sits in the source
 PASSWORD = secrets.token_hex(8)
@@ -78,3 +81,37 @@ def test_cron_outside_prod_does_nothing(in_tmp, monkeypatch):
     with patch.object(dd.subprocess, "run") as run:
         assert dd.dump_database("cron") is False
     run.assert_not_called()
+
+
+REPO = Path(__file__).resolve().parents[3]
+# what pg_dump 17 printed every night against the PostgreSQL 18.4 RDS (SCRUM-7006)
+MISMATCH = ("pg_dump: error: aborting because of server version mismatch\n"
+            "pg_dump: detail: server version: 18.4; pg_dump version: 17.12 (Debian 17.12-1.pgdg13+1)")
+
+
+def test_cron_failure_record_carries_the_pg_dump_reason(run_wrapper, tmp_path):  # noqa: F811
+    """Through the real run_cron_job.sh: the failed dump becomes ABC-JOB-FAILED with the whole
+    pg_dump reason in last_error, on one line."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    pg_dump = fake_bin / "pg_dump"
+    pg_dump.write_text(f"#!/bin/bash\nprintf '%s\\n' \"{MISMATCH.splitlines()[0]}\" \"{MISMATCH.splitlines()[1]}\" >&2\nexit 1\n")
+    pg_dump.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    env = dict(ENV, PATH=f"{fake_bin}:/usr/bin:/bin:/usr/local/bin", PYTHONPATH=str(REPO),
+               XML_PATH=str(tmp_path / "xml") + "/", HOME=str(tmp_path))
+    _proc, _out, err, _log_dir = run_wrapper(
+        ["dump_prod_database", "bash", "-c",
+         f"cd {work} && {sys.executable} -m agr_literature_service.lit_processing.data_export.dump_database -t cron"],
+        env_extra=env)
+
+    # the job's exit code is in the record (exit=1); the wrapper itself does not pass it on
+    record = err.strip()
+    assert record.startswith("ABC-JOB-FAILED job=dump_prod_database exit=1"), record
+    last_error = record.split(' last_error="', 1)[1]
+    # both stderr lines, joined; the wrapper keeps the first 200 characters
+    assert last_error.startswith(
+        "DumpFailedError: pg_dump exited with 1: pg_dump: error: aborting because of server version mismatch"
+        " | pg_dump: detail: server version: 18.4; pg_dump version: 17.12"), record
+    assert list(work.iterdir()) == [], "the failed dump file is removed"
