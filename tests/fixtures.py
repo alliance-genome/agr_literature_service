@@ -74,7 +74,7 @@ def _get_engine():
 # loaders' automation agents (and the WB placeholders) do in ABC.
 TEST_AUTOMATION_AGENTS = (
     "WBPerson", "WBPerson1", "WBPerson2", "STACIA", "NASH", "OTTO", "MANUAL_CREATOR",
-    "curator", "curator1", "curator2", "c", "u", "me", "somebody", "some_pipeline",
+    "curator", "curator1", "curator2", "c", "u", "me", "somebody", "some_pipeline", "some_classification_pipeline",
     "original_creator", "different_creator", "original_updater", "different_updater",
     "FB Author Submission",
 )

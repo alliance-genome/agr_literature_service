@@ -4769,10 +4769,10 @@ class TestTopicEntityTagBatch:
         assert exc_info.value.detail["change"] == {"kind": "delete", "index": 0}
         assert self._state(db, reference_id) == before
 
-    def test_batch_failure_with_a_new_label_stores_nothing(self, db, test_topic_entity_tag,  # noqa
-                                                           test_tag_source):  # noqa
-        # a label never seen before is created as an agent with a commit; inside the batch that commit
-        # would store the changes made before it and release the reference lock (review C1)
+    def test_batch_with_an_unknown_label_is_refused_and_stores_nothing(self, db, test_topic_entity_tag,  # noqa
+                                                                       test_tag_source):  # noqa
+        # an API client only names existing agents (PR #1417 review): a create naming a WB person not in
+        # ABC is a 422 before the batch starts, nothing is stored and no agent is created
         ref = test_topic_entity_tag.related_ref_curie
         reference_id = self._reference_id(db, ref)
         before = self._state(db, reference_id)
@@ -4781,13 +4781,11 @@ class TestTopicEntityTagBatch:
             self._batch(db, ref,
                         create=[self._payload(ref, test_tag_source.new_source_id, entity="WB:WBGene00000077",
                                               created_by=label, updated_by=label, force_insertion=True)],
-                        delete=[test_topic_entity_tag.new_tet_id, 999999999])
-        assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
-        assert exc_info.value.detail["change"] == {"kind": "delete", "index": 1}
+                        delete=[test_topic_entity_tag.new_tet_id])
+        assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
         assert self._state(db, reference_id) == before
-        # the agent itself may stay: it is created before the batch, as a single create does
         db.expire_all()
-        assert db.query(AutomationModel).filter_by(display_name=label).one_or_none() is not None
+        assert db.query(AutomationModel).filter_by(display_name=label).one_or_none() is None
 
     def test_batch_create_sees_the_updates(self, db, test_topic_entity_tag, test_tag_source):  # noqa
         # moving the fixture tag from gene 3001 to 3002 and adding a tag for 3001 (same creator, topic, source)
