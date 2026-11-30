@@ -161,19 +161,30 @@ def test_claim_script(db):  # noqa
 
 
 def test_display_name_matches_only_one_person(db):  # noqa
-    _person(db, "AGRKB:105006729012", "Uniquename Persontwelve")
+    _person(db, "AGRKB:105006729012", "Uniquename Persontwelve", mod_roles=["WBCurator"])
     assert map_to_user_id("Uniquename Persontwelve", db) == "AGRKB:105006729012"
     assert map_to_user_id("U. Persontwelve", db) == "AGRKB:105006729012"
     # a name that matches no one is echoed back (it becomes an automation agent)
     assert map_to_user_id("Nobody Bythatname", db) == "Nobody Bythatname"
 
 
-def test_a_name_several_persons_share_is_refused(db):  # noqa
-    """Review (point 5): since every imported person is an agent, a curator's name
-    can be shared; that must not silently create an automation agent named after
-    them."""
-    _person(db, "AGRKB:105006729013", "Twin Namesake")
-    _person(db, "AGRKB:105006729014", "Twin Namesake")
+def test_a_name_is_never_linked_to_a_person_without_a_login(db):  # noqa
+    """PR #1417 review (Juancarlos): only curators are matched by name. An imported
+    WB/SGD person can share a name with anyone, so their name is echoed back like
+    any unknown name instead of attributing the change to them."""
+    _person(db, "AGRKB:105006729021", "Imported Personone", email="imported.6729@example.org")
+    assert map_to_user_id("Imported Personone", db) == "Imported Personone"
+    assert map_to_user_id("I. Personone", db) == "I. Personone"
+    assert map_to_existing_user_id("Imported Personone", db) is None
+    # their curie and email still identify them
+    assert map_to_user_id("imported.6729@example.org", db) == "AGRKB:105006729021"
+
+
+def test_a_name_several_curators_share_is_refused(db):  # noqa
+    """Review (point 5): a name several curators share must not silently create an
+    automation agent named after them."""
+    _person(db, "AGRKB:105006729013", "Twin Namesake", mod_roles=["WBCurator"])
+    _person(db, "AGRKB:105006729014", "Twin Namesake", mod_roles=["SGDCurator"])
     with pytest.raises(HTTPException) as raised:
         map_to_user_id("Twin Namesake", db)
     assert raised.value.status_code == 422

@@ -217,10 +217,10 @@ def map_to_user_id(identifier: str, db: Session) -> str:
          the email is shared by more than one person (the persons with a login
          win over the others, see _preferred_persons).
       5) an existing agent label (case-insensitive)
-      6) the one person with that display name (full or initials+last) -> curie,
-         the persons with a login winning over the others as in 4); 422 when
-         several are left, naming their curies, rather than recording the change
-         under a new automation agent with that name
+      6) the one person WITH A LOGIN (mod_roles set: a curator) with that display
+         name (full or initials+last) -> curie; 422 when several curators share it.
+         Other persons are never matched by name: an imported WB/SGD person can
+         share a name with anyone, so a name is no proof of who they are.
       7) else echoed back: the audit listener creates an automation agent, as
          a new script's name does.
 
@@ -269,12 +269,13 @@ def map_to_user_id(identifier: str, db: Session) -> str:
     if users_id:
         return users_id
 
-    # 6) name (full display_name or initials+last), when only one person has it.
-    # Since SCRUM-6995 every person is an agent, so a curator's name can be shared
-    # with an imported WB/SGD person: the curator (a login) wins, and when that
-    # still leaves several, refuse to guess instead of recording the change under
-    # a new automation agent named after them.
-    named = _preferred_persons(db, _SQL_PERSONS_BY_NAME, {"id_raw": ident})
+    # 6) name (full display_name or initials+last) of a curator. Since SCRUM-6995
+    # every person is an agent, but only curators (persons with a login) are matched
+    # by name, as when only they had agents: a name can belong to any of the many
+    # imported WB/SGD persons, so it never attributes a change to one of them
+    # (PR #1417 review). Several curators with the name is a 422.
+    named = sorted({row.curie for row in db.execute(_SQL_PERSONS_BY_NAME, {"id_raw": ident})
+                    if row.has_login})
     if len(named) > 1:
         raise HTTPException(
             status_code=422,
