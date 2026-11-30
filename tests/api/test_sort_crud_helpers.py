@@ -10,7 +10,7 @@ import pytest
 
 from agr_literature_service.api.crud import sort_crud
 from agr_literature_service.api.models import (ModModel, ReferenceModel,
-                                               ModCorpusAssociationModel)
+                                               ModCorpusAssociationModel, WorkflowTagModel)
 from agr_literature_service.api.schemas import ModCorpusSortSourceType
 from agr_literature_service.lit_processing.tests.mod_populate_load import populate_test_mods
 from ..fixtures import db # noqa
@@ -132,6 +132,33 @@ class TestShowNeedReview:
         assert result["total_count"] == 1
         passed_refs = show_result.call_args[0][0]
         assert [r.reference_id for r in passed_refs] == [ref.reference_id]
+
+
+class TestGetReferencesWithCuratability:
+    """SCRUM-6882: only the given MOD's curatability tags count, and each reference once."""
+
+    def test_only_the_mods_own_tags_count(self, db): # noqa
+        populate_test_mods()
+        mod_ids = dict(db.query(ModModel.abbreviation, ModModel.mod_id).all())
+        ref_wb, ref_fb, ref_none = (ReferenceModel(curie=f"AGRKB:10100000002{n}", category="research_article")
+                                    for n in range(3))
+        db.add_all([ref_wb, ref_fb, ref_none])
+        db.flush()
+        for ref in (ref_wb, ref_fb, ref_none):
+            for mod in ("WB", "FB"):
+                db.add(ModCorpusAssociationModel(reference_id=ref.reference_id, mod_id=mod_ids[mod], corpus=True,
+                                                 mod_corpus_sort_source=ModCorpusSortSourceType.Mod_pubmed_search))
+        # two curatability tags for WB on one reference, one for FB on another
+        db.add_all([
+            WorkflowTagModel(reference_id=ref_wb.reference_id, mod_id=mod_ids["WB"], workflow_tag_id="ATP:0000103"),
+            WorkflowTagModel(reference_id=ref_wb.reference_id, mod_id=mod_ids["WB"], workflow_tag_id="ATP:0000104"),
+            WorkflowTagModel(reference_id=ref_fb.reference_id, mod_id=mod_ids["FB"], workflow_tag_id="ATP:0000106"),
+        ])
+        db.commit()
+
+        assert sort_crud.get_references_with_curatability("WB", db) == [ref_wb.reference_id]
+        assert sort_crud.get_references_with_curatability("FB", db) == [ref_fb.reference_id]
+        assert sort_crud.get_references_with_curatability("ZFIN", db) == []
 
 
 class TestGetReferencefileMod:
