@@ -131,7 +131,7 @@ make stop-debezium            # Stop Debezium services
   copies routes into `app.routes` (it adds one wrapper per router), so inspect routes via
   `app.openapi()["paths"]` instead
 - **SQLAlchemy 2.0.x** - Modern ORM with type hints
-- **PostgreSQL 17.x** - Primary database
+- **PostgreSQL 18.x** - Primary database
 - **Elasticsearch 7.x** - Search indexing
 - **Alembic** - Database migrations
 - **Docker Compose** - Development orchestration
