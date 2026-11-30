@@ -64,24 +64,37 @@ _current_agent_id: ContextVar[Optional[int]] = ContextVar(
 )
 
 
+# True while an API request is handled (set by set_global_user_from_cognito). A
+# created_by / updated_by an API client submits must then name an existing agent:
+# no agent is created from it (PR #1417 review). Scripts, which never set it, still
+# create an automation agent for a new label they assign.
+_api_request: ContextVar[bool] = ContextVar("_api_request", default=False)
+
+
 def _set_current_user(label: Optional[str], agent_id: Optional[int]) -> None:
     _current_user_id.set(label)
     _current_agent_id.set(agent_id)
 
 
-def resolve_agent_id(connection: Connection, label: str) -> int:
+def resolve_agent_id(connection: Connection, label: str, allow_create: bool = False) -> int:
     """
     Return the id of the agent labelled ``label``, creating an automation agent
-    for a label never seen before.
+    for a label never seen before, except during an API request (a 422 then,
+    unless ``allow_create``): API clients only name existing agents.
 
     Uses the in-flight Connection rather than a Session so it can run inside
     SQLAlchemy ``before_insert`` / ``before_update`` listeners (see
     ``AuditedModel``): the agent is created in the same transaction that flushes
     the audited row, so the created_by_id / updated_by_id foreign keys hold
-    without an extra commit. This is what lets an admin-token "created by" /
-    "updated by" name supplied to *any* write endpoint auto-create its agent.
+    without an extra commit.
     """
     agent_id = connection.execute(_SQL_AGENT_BY_LABEL, {"label": label}).scalar()
+    if agent_id is None and _api_request.get() and not allow_create:
+        raise HTTPException(
+            status_code=422,
+            detail=(f"Unknown agent {label!r}: created_by / updated_by must be a person's AGRKB curie, "
+                    "a person cross reference, an email or the name of an existing automation agent"),
+        )
     if agent_id is None:
         if ":" in label:
             # API input never gets here (map_to_user_id refuses an unknown curie), but a
@@ -95,16 +108,17 @@ def resolve_agent_id(connection: Connection, label: str) -> int:
     return agent_id
 
 
-def _ensure_automation_user(db: Session, program_name: str) -> "UserModel":
+def _ensure_automation_user(db: Session, program_name: str, allow_create: bool = False) -> "UserModel":
     """
     Return the agent labelled ``program_name``, creating it as an automation
-    agent if needed (committed, so other sessions can reference it at once).
+    agent if needed (committed, so other sessions can reference it at once);
+    during an API request only with ``allow_create`` (see resolve_agent_id).
     """
     from agr_literature_service.api.models.user_model import UserModel
 
     agent_id = db.execute(_SQL_AGENT_BY_LABEL, {"label": program_name}).scalar()
     if agent_id is None:
-        agent_id = resolve_agent_id(db.connection(), program_name)
+        agent_id = resolve_agent_id(db.connection(), program_name, allow_create=allow_create)
         db.commit()
     return db.get(UserModel, agent_id)
 
@@ -112,9 +126,10 @@ def _ensure_automation_user(db: Session, program_name: str) -> "UserModel":
 def set_global_user_id(db: Session, id: str) -> None:
     """
     Set the current user for this request/context by label (e.g., script or
-    program name). An unknown label becomes an automation agent.
+    program name). An unknown label becomes an automation agent: the code names
+    itself here, not an API client.
     """
-    _set_current_user(id, _ensure_automation_user(db, id).user_id)
+    _set_current_user(id, _ensure_automation_user(db, id, allow_create=True).user_id)
 
 
 @contextmanager
@@ -138,7 +153,8 @@ def acting_as(agent: Optional[Tuple[int, str]]) -> Iterator[None]:
 
 def add_user_if_not_exists(db: Session, user_id: str) -> None:
     """
-    Back-compat helper. New labels are created as automation agents.
+    Back-compat helper for scripts. New labels are created as automation agents,
+    except during an API request (a 422 then, see resolve_agent_id).
     """
     _ensure_automation_user(db, user_id)
 
@@ -150,7 +166,11 @@ def set_global_user_from_cognito(db: Session, cognito_user: Optional[Dict[str, A
     For ID tokens (user login): Looks up user by email via email table join.
     For access tokens (service accounts): Uses 'default_user' and creates if needed.
     For None (VPN bypass): Sets current user to None (anonymous access).
+
+    From here on the request may not create an agent from a submitted
+    created_by / updated_by (see _api_request).
     """
+    _api_request.set(True)
     # VPN bypass - no authenticated user (anonymous access)
     if cognito_user is None:
         _set_current_user(None, None)
@@ -329,7 +349,7 @@ def get_current_user_pk(db: Session) -> Optional[int]:
     label = _current_user_id.get()
     if label is None:
         return None
-    return _ensure_automation_user(db, label).user_id
+    return _ensure_automation_user(db, label, allow_create=True).user_id
 
 
 def link_user_to_person(db: Session, user_id_str: str, person_id: int) -> None:

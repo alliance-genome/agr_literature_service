@@ -3,9 +3,11 @@ SCRUM-6995: agent is the parent table of person and automation, which share its 
 
 An agent's label (the curie of a person, or an automation's display_name) is what the API
 shows as created_by / updated_by; resolve_agent_id turns a label back into agent.id, creating
-an automation agent for a label it has never seen.
+an automation agent for a label it has never seen -- from a script only: during an API request
+a submitted label must name an existing agent (PR #1417 review).
 """
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
@@ -308,3 +310,26 @@ def test_link_user_to_person_merges_the_automation(db):  # noqa
     link_user_to_person(db, "AGENT_TEST_LINK_LOGIN", person.person_id)
     assert db.get(UserModel, automation_id) is None
     assert resolve_agent_id(db.connection(), "AGRKB:AGENT-TEST-LINK") == person.person_id
+
+
+def test_an_api_request_never_creates_an_agent_from_a_submitted_label(db):  # noqa
+    """PR #1417 review: during an API request a created_by / updated_by that names no agent is a
+    422 and no agent is created; the request's own user (set_global_user_id) still may be."""
+    subject = _person(db, "AGRKB:AGENT-TEST-API-REQUEST")
+    db.commit()
+    token = user_mod._api_request.set(True)
+    try:
+        db.add(PersonNoteModel(person_id=subject.person_id, note="api", created_by="agent_test_never_seen"))
+        with pytest.raises(HTTPException) as raised:
+            db.commit()
+        assert raised.value.status_code == 422
+        db.rollback()
+        assert db.query(AutomationModel).filter_by(display_name="agent_test_never_seen").count() == 0
+        set_global_user_id(db, "agent_test_api_service_user")
+        assert db.query(AutomationModel).filter_by(display_name="agent_test_api_service_user").count() == 1
+    finally:
+        user_mod._api_request.reset(token)
+    # a script still creates the agent of a label it assigns
+    db.add(PersonNoteModel(person_id=subject.person_id, note="script", created_by="agent_test_never_seen"))
+    db.commit()
+    assert db.query(AutomationModel).filter_by(display_name="agent_test_never_seen").count() == 1

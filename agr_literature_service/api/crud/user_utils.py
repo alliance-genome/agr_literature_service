@@ -187,46 +187,46 @@ def person_for_identifier(db: Session, identifier: str) -> Optional[str]:
             or db.execute(_SQL_PERSON_BY_XREF, {"curie": ident}).scalar())
 
 
-def _resolve_wb_placeholder(db: Session, placeholder: str) -> str:
-    """Label for a WB person id that matches no person yet: its existing
-    placeholder automation agent (matched case-insensitively, so it is never
-    duplicated), else the bare id, which the audit listener creates."""
+def _resolve_wb_placeholder(db: Session, placeholder: str, identifier: str) -> str:
+    """Label for a WB person id that matches no person: its existing placeholder
+    automation agent (matched case-insensitively), which keeps its records until
+    claim_wb_placeholder merges it into the person. No new placeholder is made: the
+    WB persons are imported into ABC before the loads that name them (PR #1417
+    review), so a WB person id not in ABC is a 422."""
     existing = db.execute(_SQL_AUTOMATION_AGENT, {"label": placeholder}).fetchone()
     if existing:
         return existing.display_name
-    logger.warning(f"{placeholder} matches no person in ABC; recording it under a placeholder automation "
-                   "agent until the WB persons are imported")
-    return placeholder
+    raise HTTPException(
+        status_code=422,
+        detail=(f"Unknown person identifier: {identifier!r} matches no person in ABC; "
+                "the WB person must be imported first."),
+    )
 
 
 def map_to_user_id(identifier: str, db: Session) -> str:
     """
-    Resolve an external identifier to the label of an agent (automation name or person curie).
+    Resolve the created_by / updated_by an API client submitted to the label of an
+    EXISTING agent (a person's curie or an automation agent's name). No agent is
+    created from it (PR #1417 review): an identifier that names no agent is a 422.
 
     The kind of identifier is decided by its shape (SCRUM-6729):
       1) a person: an AGRKB person curie, a person cross reference curie
          (WB:WBPerson1, ORCID:..., SGD:Colleague_...) or a bare WBPerson id
-         -> the person's curie (a person is an agent, SCRUM-6995). A WB person's
-         placeholder automation agent keeps its records until
-         claim_wb_placeholder merges it into the person.
-      2) a WB person id that matches no person -> its placeholder automation
-         agent, reused case-insensitively; a new one only for a new id.
-      3) any other curie-shaped identifier -> 422: it can only be a person, and
-         it would otherwise become a fake automation agent.
+         -> the person's curie (a person is an agent, SCRUM-6995).
+      2) a WB person id that matches no person -> its existing placeholder
+         automation agent (merged into the person by claim_wb_placeholder once
+         the person is in ABC); 422 if there is none.
+      3) any other curie-shaped identifier -> 422.
       4) contains '@': the person with that email -> curie; 422 if none, or if
          the email is shared by more than one person (the persons with a login
          win over the others, see _preferred_persons).
-      5) an existing agent label (case-insensitive)
-      6) the one person WITH A LOGIN (mod_roles set: a curator) with that display
-         name (full or initials+last) -> curie; 422 when several curators share it.
-         Other persons are never matched by name: an imported WB/SGD person can
-         share a name with anyone, so a name is no proof of who they are.
-      7) else echoed back: the audit listener creates an automation agent, as
-         a new script's name does.
+      5) the name of an existing automation agent (case-insensitive).
+      6) else 422. A person's display name is not accepted: it can belong to any
+         of the many imported WB/SGD persons, so it is no proof of who they are.
 
-    Returns: the agent label (text)
-    Raises:  HTTPException(422) for an unknown person curie or email, and for an
-             email or a name more than one person has.
+    Returns: the agent label (text), "" for an empty identifier
+    Raises:  HTTPException(422) when the identifier names no agent, or an email
+             more than one person has.
     """
     if not identifier or not identifier.strip():
         return ""
@@ -234,14 +234,14 @@ def map_to_user_id(identifier: str, db: Session) -> str:
     ident = identifier.strip()
 
     # 1) a person, by AGRKB curie or cross reference
-    placeholder = wb_person_placeholder(ident)
     person = person_for_identifier(db, ident)
     if person:
         return person
 
-    # 2) a WB person not in ABC yet
+    # 2) a WB person not in ABC
+    placeholder = wb_person_placeholder(ident)
     if placeholder:
-        return _resolve_wb_placeholder(db, placeholder)
+        return _resolve_wb_placeholder(db, placeholder, identifier)
 
     # 3) an unknown person curie
     if _CURIE_RE.match(ident):
@@ -264,28 +264,18 @@ def map_to_user_id(identifier: str, db: Session) -> str:
             )
         return curies[0]
 
-    # 5) textual users.id
-    users_id = db.execute(_SQL_MATCH_USERS_ID_TEXT, {"identifier": ident}).scalar_one_or_none()
-    if users_id:
-        return users_id
+    # 5) an existing automation agent
+    automation = db.execute(_SQL_AUTOMATION_AGENT, {"label": ident}).fetchone()
+    if automation:
+        return automation.display_name
 
-    # 6) name (full display_name or initials+last) of a curator. Since SCRUM-6995
-    # every person is an agent, but only curators (persons with a login) are matched
-    # by name, as when only they had agents: a name can belong to any of the many
-    # imported WB/SGD persons, so it never attributes a change to one of them
-    # (PR #1417 review). Several curators with the name is a 422.
-    named = sorted({row.curie for row in db.execute(_SQL_PERSONS_BY_NAME, {"id_raw": ident})
-                    if row.has_login})
-    if len(named) > 1:
-        raise HTTPException(
-            status_code=422,
-            detail=(f"User identifier {identifier!r} matches more than one person "
-                    f"({', '.join(named)}); use the person's AGRKB ID or email"),
-        )
-    if named:
-        return named[0]
-    # 7) unknown: echoed back, and the audit listener creates an automation agent
-    return ident
+    # 6) nothing else names an agent
+    raise HTTPException(
+        status_code=422,
+        detail=(f"Unknown user identifier: {identifier!r}. Expected a person's AGRKB curie, "
+                "a person cross reference (e.g. WB:WBPerson1843), an email, or the name of an "
+                "existing automation agent."),
+    )
 
 
 def resolve_named_agent(identifier: str, db: Session, field: str = "updated_by") -> Tuple[int, str]:
@@ -401,21 +391,10 @@ def _person_agent(db: Session, curie: str) -> int:
 
 def map_to_existing_user_id(identifier: str, db: Session) -> Optional[str]:
     """
-    Like map_to_user_id, but returns None when the identifier does not resolve
-    to an EXISTING users row.
-
-    map_to_user_id deliberately echoes unknown identifiers back so admin-token
-    loads can auto-create their users rows (see audited_model auto-create).
-    Callers that must NOT mint users from caller-supplied audit fields -- e.g.
-    PATCH created_by/updated_by, where the UI used to send its auth token's
-    Cognito sub (SCRUM-6459) -- use this and drop the field when it returns
-    None, letting the audited-model listener stamp the authenticated user.
-
-    Unlike map_to_user_id, an unknown EMAIL or person curie, or a name several
-    persons share, also returns None here (there it raises 422) -- all
-    no-match outcomes look the same to a caller of this helper. A real person
-    named by curie, cross reference, email or name resolves to that person,
-    which is its own agent (SCRUM-6995), not a made-up user.
+    Like map_to_user_id, but returns None instead of raising a 422 when the
+    identifier names no agent. For PATCH created_by/updated_by, where the UI used
+    to send its auth token's Cognito sub (SCRUM-6459): the caller drops the field
+    and the audited-model listener stamps the authenticated user.
     """
     try:
         mapped = map_to_user_id(identifier, db)

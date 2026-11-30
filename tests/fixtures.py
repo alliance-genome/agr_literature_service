@@ -69,6 +69,24 @@ def _get_engine():
     return _engine
 
 
+# Automation agents the tests name as created_by / updated_by. An API client may only
+# name an existing agent (PR #1417 review), so they exist before every test, as the
+# loaders' automation agents (and the WB placeholders) do in ABC.
+TEST_AUTOMATION_AGENTS = (
+    "WBPerson", "WBPerson1", "WBPerson2", "STACIA", "NASH", "OTTO", "MANUAL_CREATOR",
+    "curator", "curator1", "curator2", "c", "u", "me", "somebody", "some_pipeline",
+    "original_creator", "different_creator", "original_updater", "different_updater",
+    "FB Author Submission",
+)
+
+
+def _ensure_test_automation_agents(db_session: Session) -> None:
+    from agr_literature_service.api.user import resolve_agent_id
+    for label in TEST_AUTOMATION_AGENTS:
+        resolve_agent_id(db_session.connection(), label, allow_create=True)
+    db_session.commit()
+
+
 @pytest.fixture
 def db() -> Generator[Session, None, None]:
     print("***** Creating DB session *****")
@@ -81,6 +99,7 @@ def db() -> Generator[Session, None, None]:
         db_session = sessionmaker(bind=engine, autoflush=True)()  # Create session
         db_session.commit()
         delete_all_table_content(engine, db_session)  # Clean before test starts
+        _ensure_test_automation_agents(db_session)
         yield db_session
         delete_all_table_content(engine, db_session)  # Clean after test ends
         drop_open_db_sessions(db_session)  # Close any open sessions

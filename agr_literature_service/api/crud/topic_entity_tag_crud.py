@@ -944,7 +944,7 @@ def apply_tag_patch(db: Session, topic_entity_tag: TopicEntityTagModel,
     # that maps to no users row (e.g. the UI sending its Cognito token sub,
     # SCRUM-6459) is dropped so the audited-model before_update listener stamps
     # the authenticated user, instead of the raw value being stored and an
-    # orphan automation users row being minted by the auto-create path.
+    # orphan automation agent being minted.
     for audit_field in ("created_by", "updated_by"):
         if patch_data_dict.get(audit_field) is None:
             continue
@@ -1036,10 +1036,10 @@ def _batch_tag(db: Session, tag_id: int, reference_id: int) -> TopicEntityTagMod
 
 
 def _create_batch_agents(db: Session, request: TopicEntityTagBatchRequest) -> None:
-    """Create, before the batch starts, the agents its creates name: a new agent is committed
-    at once (_ensure_automation_user), which inside the batch would store the changes made
-    so far and release the reference lock. A single create makes them the same way. Labels
-    named only by updates are left to apply_tag_patch, which drops unknown ones (SCRUM-6459)."""
+    """Check, before the batch starts, that the created_by / updated_by its creates name are
+    existing agents: one that names no agent is a 422 for that create, and none is created
+    (PR #1417 review). Labels named only by updates are left to apply_tag_patch, which drops
+    unknown ones (SCRUM-6459)."""
     for index, new_tag in enumerate(request.create):
         try:
             labels = {field: map_to_user_id(getattr(new_tag, field), db)

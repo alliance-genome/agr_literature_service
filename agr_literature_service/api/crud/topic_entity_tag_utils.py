@@ -13,7 +13,7 @@ from agr_literature_service.api.crud.ateam_db_helpers import \
     map_curies_to_names, search_ancestors_or_descendants
 from agr_literature_service.api.models import TagSourceModel, \
     ReferenceModel, ModModel, TopicEntityTagModel
-from agr_literature_service.api.user import add_user_if_not_exists
+from agr_literature_service.api.crud.user_utils import map_to_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -89,10 +89,12 @@ def get_mod_id_from_mod_abbreviation(db: Session, mod_abbreviation: str):
 
 
 def add_audited_object_users_if_not_exist(db: Session, audited_obj: Dict):
-    if "created_by" in audited_obj and audited_obj["created_by"]:
-        add_user_if_not_exists(db, audited_obj["created_by"])
-    if "updated_by" in audited_obj and audited_obj["updated_by"]:
-        add_user_if_not_exists(db, audited_obj["updated_by"])
+    """Resolve the created_by / updated_by an API client submitted to existing agents'
+    labels, in place: a 422 for one that names no agent (map_to_user_id); none is
+    created (PR #1417 review)."""
+    for field in ("created_by", "updated_by"):
+        if audited_obj.get(field):
+            audited_obj[field] = map_to_user_id(audited_obj[field], db)
 
 
 def add_source_obj_to_db_session(db: Session, source: Dict):

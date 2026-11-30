@@ -1,7 +1,8 @@
 """SCRUM-6729: created_by / updated_by identifiers are resolved by their shape. Person curies and cross
 references (WB:WBPerson..., bare WBPerson..., ORCID:...) resolve to the person; a WB person not in ABC yet keeps
-one placeholder automation agent; an unknown person curie or email is a 422, never a made-up agent.
-SCRUM-6995: a person is its own agent, and the claim script merges a placeholder into its person."""
+its existing placeholder automation agent; an unknown person curie or email is a 422, never a made-up agent.
+SCRUM-6995: a person is its own agent, and the claim script merges a placeholder into its person.
+PR #1417 review: an API client only names an existing agent; anything else, a person's name included, is a 422."""
 import importlib.util
 from pathlib import Path
 from typing import Any, cast
@@ -79,16 +80,19 @@ def test_wb_person_resolves_to_the_person_and_leaves_the_placeholder(db):  # noq
     assert _named(db, "WBPerson672901") == 1
 
 
-def test_wb_person_not_in_abc_reuses_one_placeholder(db):  # noqa
+def test_wb_person_not_in_abc_reuses_its_placeholder_or_is_refused(db):  # noqa
     _placeholder(db, "WBPerson672903")
     # an existing placeholder is reused, whatever the case or prefix
     assert map_to_user_id("wbperson672903", db) == "WBPerson672903"
     assert map_to_user_id("WB:WBPerson672903", db) == "WBPerson672903"
     assert map_to_existing_user_id("WBPerson672903", db) == "WBPerson672903"
     assert _named(db, "WBPerson672903") == 1
-    # a WB person id never seen before gets its bare form, which the audit listener creates
-    assert map_to_user_id("WB:wbperson672904", db) == "WBPerson672904"
+    # a WB person never seen before must be imported first: no new placeholder
+    with pytest.raises(HTTPException) as exc:
+        map_to_user_id("WB:wbperson672904", db)
+    assert exc.value.status_code == 422
     assert map_to_existing_user_id("WBPerson672904", db) is None
+    assert _named(db, "WBPerson672904") == 0
 
 
 def test_person_curies_and_cross_references(db):  # noqa
@@ -119,12 +123,16 @@ def test_email(db):  # noqa
         assert exc.value.status_code == 422
 
 
-def test_automation_names_unchanged(db):  # noqa
+def test_only_existing_automation_names(db):  # noqa
     _placeholder(db, "load_something_6729")
     assert map_to_user_id("LOAD_SOMETHING_6729", db) == "load_something_6729"
-    # a new script name is still echoed back for the audit listener to create
-    assert map_to_user_id("new_script_6729", db) == "new_script_6729"
-    assert map_to_user_id("WBPersonundefined", db) == "WBPersonundefined"
+    # a name that is no agent is refused: an API client never creates one
+    for unknown in ("new_script_6729", "WBPersonundefined"):
+        with pytest.raises(HTTPException) as exc:
+            map_to_user_id(unknown, db)
+        assert exc.value.status_code == 422
+        assert map_to_existing_user_id(unknown, db) is None
+        assert _named(db, unknown) == 0
 
 
 def test_claim_script(db):  # noqa
@@ -160,54 +168,42 @@ def test_claim_script(db):  # noqa
     assert claim_wb_placeholder(db, "WBPerson672910") is None
 
 
-def test_display_name_matches_only_one_person(db):  # noqa
-    _person(db, "AGRKB:105006729012", "Uniquename Persontwelve", mod_roles=["WBCurator"])
-    assert map_to_user_id("Uniquename Persontwelve", db) == "AGRKB:105006729012"
-    assert map_to_user_id("U. Persontwelve", db) == "AGRKB:105006729012"
-    # a name that matches no one is echoed back (it becomes an automation agent)
-    assert map_to_user_id("Nobody Bythatname", db) == "Nobody Bythatname"
-
-
-def test_a_name_is_never_linked_to_a_person_without_a_login(db):  # noqa
-    """PR #1417 review (Juancarlos): only curators are matched by name. An imported
-    WB/SGD person can share a name with anyone, so their name is echoed back like
-    any unknown name instead of attributing the change to them."""
+def test_a_persons_name_is_refused(db):  # noqa
+    """PR #1417 review (Juancarlos): a person's name is never accepted, a curator's
+    included: it can belong to any of the many imported WB/SGD persons."""
+    _person(db, "AGRKB:105006729012", "Uniquename Persontwelve", email="curator.6729b@example.org",
+            mod_roles=["WBCurator"])
     _person(db, "AGRKB:105006729021", "Imported Personone", email="imported.6729@example.org")
-    assert map_to_user_id("Imported Personone", db) == "Imported Personone"
-    assert map_to_user_id("I. Personone", db) == "I. Personone"
-    assert map_to_existing_user_id("Imported Personone", db) is None
-    # their curie and email still identify them
+    for name in ("Uniquename Persontwelve", "U. Persontwelve", "Imported Personone", "I. Personone",
+                 "Nobody Bythatname"):
+        with pytest.raises(HTTPException) as exc:
+            map_to_user_id(name, db)
+        assert exc.value.status_code == 422
+        assert map_to_existing_user_id(name, db) is None
+        assert _named(db, name) == 0
+    # their curie and email identify them
+    assert map_to_user_id("AGRKB:105006729012", db) == "AGRKB:105006729012"
+    assert map_to_user_id("curator.6729b@example.org", db) == "AGRKB:105006729012"
     assert map_to_user_id("imported.6729@example.org", db) == "AGRKB:105006729021"
 
 
-def test_a_name_several_curators_share_is_refused(db):  # noqa
-    """Review (point 5): a name several curators share must not silently create an
-    automation agent named after them."""
-    _person(db, "AGRKB:105006729013", "Twin Namesake", mod_roles=["WBCurator"])
-    _person(db, "AGRKB:105006729014", "Twin Namesake", mod_roles=["SGDCurator"])
-    with pytest.raises(HTTPException) as raised:
-        map_to_user_id("Twin Namesake", db)
-    assert raised.value.status_code == 422
-    assert "AGRKB:105006729013" in raised.value.detail and "AGRKB:105006729014" in raised.value.detail
-    assert db.query(AutomationModel).filter(UserModel.display_name == "Twin Namesake").count() == 0
-
-
 def test_a_curator_wins_over_imported_persons_with_the_same_email_or_name(db):  # noqa
-    """Review: an email or a name a curator (a login) shares with imported WB/SGD persons is the
-    curator's, as when only curators were agents; several curators sharing it is still a 422."""
+    """Review: an email a curator (a login) shares with imported WB/SGD persons is the curator's,
+    as when only curators were agents; so is a name in resolve_named_agent (SCRUM-6819), which
+    still accepts names. Several curators sharing a name is a 422 there."""
     curator = "AGRKB:105006729015"
     _person(db, curator, "Shared Curatorname", email="curator.6729@example.org", mod_roles=["WBCurator"])
     _person(db, "AGRKB:105006729016", "Shared Curatorname", email="curator.6729@example.org")
     _person(db, "AGRKB:105006729017", "Shared Curatorname", email="curator.6729@example.org")
+    assert map_to_user_id("curator.6729@example.org", db) == curator
+    assert map_to_existing_user_id("curator.6729@example.org", db) == curator
     for identifier in ("curator.6729@example.org", "Shared Curatorname", "S. Curatorname"):
-        assert map_to_user_id(identifier, db) == curator
-        assert map_to_existing_user_id(identifier, db) == curator
         assert resolve_named_agent(identifier, db)[1] == curator
     _person(db, "AGRKB:105006729018", "Twin Curatorname", mod_roles=["WBCurator"])
     _person(db, "AGRKB:105006729019", "Twin Curatorname", mod_roles=["SGDCurator"])
     _person(db, "AGRKB:105006729020", "Twin Curatorname")
     with pytest.raises(HTTPException) as raised:
-        map_to_user_id("Twin Curatorname", db)
+        resolve_named_agent("Twin Curatorname", db)
     assert raised.value.status_code == 422
     assert "AGRKB:105006729018" in raised.value.detail and "AGRKB:105006729019" in raised.value.detail
     assert "AGRKB:105006729020" not in raised.value.detail

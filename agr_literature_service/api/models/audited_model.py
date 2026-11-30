@@ -191,14 +191,17 @@ class AuditedModel(object):
 
 
 def agent_id_for_label(connection, label):
-    """agent.id for a label; the current user's id is already known."""
+    """agent.id for a label; the current user's id is already known. The current
+    user (or default_user) may be created even during an API request; a label an
+    API client submitted may not (see api.user._api_request)."""
     if label is None:
         return None
-    if label == get_global_user_id():
+    current = get_global_user_id()
+    if label == current:
         agent_id = get_current_agent_id()
         if agent_id is not None:
             return agent_id
-    return resolve_agent_id(connection, label)
+    return resolve_agent_id(connection, label, allow_create=label in (current, get_default_user_value()))
 
 
 def _assigned(target, attribute):
@@ -226,8 +229,8 @@ def _set_created_and_updated(mapper, connection, target):
     created_by, updated_by = impute_audit_user_ids(
         _assigned(target, 'created_by'), _assigned(target, 'updated_by'), get_default_user_value()
     )
-    # Resolve the labels to agent ids, auto-creating an agent for an explicitly
-    # supplied "created by"/"updated by" name (e.g. from an admin-token tag load)
+    # Resolve the labels to agent ids, auto-creating an agent for a label a script
+    # assigns (never for one an API client submitted, see agent_id_for_label)
     # so it does not violate the foreign key. The current user's id is already
     # known (it is resolved at request setup in set_global_user_*), which keeps
     # the lookup -- and the agent.id sequence burn of ON CONFLICT -- off the hot
@@ -263,7 +266,7 @@ def _set_updated(mapper, connection, target):
     if updated_by is None and not state.attrs.updated_by_id.history.has_changes():
         updated_by = get_global_user_id() or get_default_user_value()
     # Resolve the (possibly caller-supplied) labels to agent ids before the
-    # UPDATE hits the FK constraint, auto-creating unknown ones.
+    # UPDATE hits the FK constraint, auto-creating unknown ones (from scripts only).
     if updated_by is not None:
         target.updated_by_id = agent_id_for_label(connection, updated_by)
     created_by = _assigned(target, 'created_by')
