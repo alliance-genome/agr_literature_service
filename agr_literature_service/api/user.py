@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 # An agent's label is the curie of its person, or else its display_name (an
 # automation's name): the string the API shows as created_by / updated_by (the
 # legacy users.id). Exact match, as users.id was; an automation name is unique.
-# A label is an automation's name or a person's curie (automation names never contain ':').
+# A label is an automation's name or a person's curie (automation names never contain ':':
+# the migration checks the existing ones and resolve_agent_id warns about a new one).
 _SQL_AGENT_BY_LABEL = text("""
     SELECT id FROM (
         SELECT a.id FROM agent a WHERE a.agent_type = 'automation' AND a.display_name = :label
@@ -82,6 +83,12 @@ def resolve_agent_id(connection: Connection, label: str) -> int:
     """
     agent_id = connection.execute(_SQL_AGENT_BY_LABEL, {"label": label}).scalar()
     if agent_id is None:
+        if ":" in label:
+            # API input never gets here (map_to_user_id refuses an unknown curie), but a
+            # script assigning created_by directly can: once a person gets this curie,
+            # the label names two agents
+            logger.warning("Creating automation agent %r: the name looks like a curie, "
+                           "so it is ambiguous with a person's label", label)
         agent_id = connection.execute(_SQL_INSERT_AUTOMATION_AGENT, {"label": label}).scalar()
     if agent_id is None:  # a concurrent transaction inserted it first
         agent_id = connection.execute(_SQL_AGENT_BY_LABEL, {"label": label}).scalar()
@@ -222,7 +229,9 @@ def _has_recognized_role_group(cognito_user: Dict[str, Any]) -> bool:
 
 # The person with this email address: it is the user's agent (person.id = agent.id,
 # SCRUM-6995) and its label is the person curie. roles_unset flags a person an admin
-# registered without Cognito roles, which the first login records.
+# registered without Cognito roles, which the first login records. When several
+# persons share the email (a curator and an imported WB/SGD person), the one with
+# a login (mod_roles set) wins.
 # Match case-insensitively because (a) person_email may store the original
 # mixed-case address and (b) Cognito tokens often carry mixed case. The
 # ix_person_email_lower_email_address functional index supports the lower()
@@ -232,7 +241,7 @@ _SQL_AGENT_BY_EMAIL = text("""
     FROM person p
     JOIN person_email e ON e.person_id = p.id
     WHERE lower(e.email_address) = lower(:email)
-    ORDER BY p.id
+    ORDER BY p.mod_roles IS NULL, p.id
     LIMIT 1
 """)
 
@@ -382,7 +391,10 @@ def ensure_cognito_user_registered(cognito_user: Dict[str, Any]) -> None:
         from agr_literature_service.api.database.main import SessionLocal
         db = SessionLocal()
         row = db.execute(_SQL_AGENT_BY_EMAIL, {"email": email}).fetchone()
-        if row is None:
+        # A person already registered (by an admin, or an imported WB/SGD person
+        # with this email) still needs the Cognito roles recorded: every person
+        # is an agent now (SCRUM-6995), so the lookup finds it.
+        if row is None or row.roles_unset:
             _register_cognito_user(db, cognito_user, email)
             logger.info("Auto-registered Cognito user %s", email)
         _registered_emails.add(key)

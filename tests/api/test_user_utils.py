@@ -27,12 +27,12 @@ script = importlib.util.module_from_spec(_spec)
 cast(Any, _spec.loader).exec_module(script)
 
 
-def _person(db, curie, name, xref=None, email=None):  # noqa
-    """Get-or-create a person, optionally with a cross reference and an email; a person is an agent
-    (SCRUM-6995) and its agent row survives the per-test cleanup."""
+def _person(db, curie, name, xref=None, email=None, mod_roles=None):  # noqa
+    """Get-or-create a person, optionally with a cross reference, an email and a login (mod_roles);
+    a person is an agent (SCRUM-6995) and its agent row survives the per-test cleanup."""
     person = db.query(PersonModel).filter(PersonModel.curie == curie).one_or_none()
     if person is None:
-        person = PersonModel(display_name=name, curie=curie)
+        person = PersonModel(display_name=name, curie=curie, mod_roles=mod_roles)
         db.add(person)
         db.flush()
         if xref:
@@ -179,3 +179,24 @@ def test_a_name_several_persons_share_is_refused(db):  # noqa
     assert raised.value.status_code == 422
     assert "AGRKB:105006729013" in raised.value.detail and "AGRKB:105006729014" in raised.value.detail
     assert db.query(AutomationModel).filter(UserModel.display_name == "Twin Namesake").count() == 0
+
+
+def test_a_curator_wins_over_imported_persons_with_the_same_email_or_name(db):  # noqa
+    """Review: an email or a name a curator (a login) shares with imported WB/SGD persons is the
+    curator's, as when only curators were agents; several curators sharing it is still a 422."""
+    curator = "AGRKB:105006729015"
+    _person(db, curator, "Shared Curatorname", email="curator.6729@example.org", mod_roles=["WBCurator"])
+    _person(db, "AGRKB:105006729016", "Shared Curatorname", email="curator.6729@example.org")
+    _person(db, "AGRKB:105006729017", "Shared Curatorname", email="curator.6729@example.org")
+    for identifier in ("curator.6729@example.org", "Shared Curatorname", "S. Curatorname"):
+        assert map_to_user_id(identifier, db) == curator
+        assert map_to_existing_user_id(identifier, db) == curator
+        assert resolve_named_agent(identifier, db)[1] == curator
+    _person(db, "AGRKB:105006729018", "Twin Curatorname", mod_roles=["WBCurator"])
+    _person(db, "AGRKB:105006729019", "Twin Curatorname", mod_roles=["SGDCurator"])
+    _person(db, "AGRKB:105006729020", "Twin Curatorname")
+    with pytest.raises(HTTPException) as raised:
+        map_to_user_id("Twin Curatorname", db)
+    assert raised.value.status_code == 422
+    assert "AGRKB:105006729018" in raised.value.detail and "AGRKB:105006729019" in raised.value.detail
+    assert "AGRKB:105006729020" not in raised.value.detail

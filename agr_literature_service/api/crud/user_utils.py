@@ -5,6 +5,7 @@ from typing import List, Optional, Tuple
 from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import TextClause
 
 logger = logging.getLogger(__name__)
 
@@ -38,12 +39,13 @@ ORDER BY id
 LIMIT 1
 """)
 
-# 2) name (display_name full or initials+last) -> person curies, at most 5:
-# more than one is ambiguous
+# 2) name (display_name full or initials+last) -> person curies, at most 5, with
+# has_login (mod_roles set) and those first: see _preferred_persons
 _SQL_PERSONS_BY_NAME = text(r"""
 WITH parts AS (
   SELECT
     p.curie AS id,
+    p.mod_roles IS NOT NULL AS has_login,
     a.display_name,
     regexp_split_to_array(trim(a.display_name), '\s+') AS toks
   FROM person p
@@ -52,6 +54,7 @@ WITH parts AS (
 name_forms AS (
   SELECT
     id,
+    has_login,
 
     -- Full name: lower THEN collapse spaces (preserve letters)
     regexp_replace(lower(display_name), '\s+', ' ', 'g') AS full_space_norm,
@@ -102,7 +105,7 @@ id_norm AS (
       '[^a-z0-9]', '', 'g'
     ) AS id_compact_norm
 )
-SELECT nf.id
+SELECT nf.id AS curie, nf.has_login
 FROM name_forms nf, id_norm i
 WHERE
       nf.full_space_norm = i.id_space_norm
@@ -110,7 +113,7 @@ WHERE
    OR concat(nf.initials_concat_norm, nf.last_norm) = i.id_compact_norm
    OR concat(nf.first_initial_norm, ' ', nf.last_norm) = i.id_alnum_norm
    OR concat(nf.first_initial_norm, nf.last_norm) = i.id_compact_norm
-ORDER BY nf.id
+ORDER BY NOT nf.has_login, nf.id
 LIMIT 5
 """)
 
@@ -125,14 +128,27 @@ _SQL_PERSON_BY_CURIE = text(r"""
 SELECT curie FROM person WHERE lower(curie) = lower(:curie)
 """)
 
+# email -> person curies, at most 5, with has_login and those first: see _preferred_persons
 _SQL_PERSONS_BY_EMAIL = text(r"""
-SELECT DISTINCT p.curie
+SELECT DISTINCT p.curie, p.mod_roles IS NOT NULL AS has_login
 FROM person p
 JOIN person_email e ON e.person_id = p.id
 WHERE lower(e.email_address) = lower(:email)
-ORDER BY p.curie
+ORDER BY has_login DESC, p.curie
 LIMIT 5
 """)
+
+
+def _preferred_persons(db: Session, sql: TextClause, params: dict) -> List[str]:
+    """Curies of the persons an email or name lookup matched, those with a login
+    (mod_roles set) only, when any has one. Every person is an agent since
+    SCRUM-6995, including the thousands of imported WB/SGD persons, so a
+    curator's email or name can also belong to an imported person; the curator
+    is the one meant. More than one curie left is ambiguous."""
+    rows = db.execute(sql, params).fetchall()
+    with_login = sorted({row.curie for row in rows if row.has_login})
+    return with_login or sorted({row.curie for row in rows})
+
 
 _SQL_PERSON_ID = text(r"""
 SELECT id FROM person WHERE curie = :curie
@@ -198,11 +214,13 @@ def map_to_user_id(identifier: str, db: Session) -> str:
       3) any other curie-shaped identifier -> 422: it can only be a person, and
          it would otherwise become a fake automation agent.
       4) contains '@': the person with that email -> curie; 422 if none, or if
-         the email is shared by more than one person.
+         the email is shared by more than one person (the persons with a login
+         win over the others, see _preferred_persons).
       5) an existing agent label (case-insensitive)
-      6) the one person with that display name (full or initials+last) -> curie;
-         422 when several persons share it, naming their curies, rather than
-         recording the change under a new automation agent with that name
+      6) the one person with that display name (full or initials+last) -> curie,
+         the persons with a login winning over the others as in 4); 422 when
+         several are left, naming their curies, rather than recording the change
+         under a new automation agent with that name
       7) else echoed back: the audit listener creates an automation agent, as
          a new script's name does.
 
@@ -235,7 +253,7 @@ def map_to_user_id(identifier: str, db: Session) -> str:
 
     # 4) email
     if "@" in ident:
-        curies = list(db.execute(_SQL_PERSONS_BY_EMAIL, {"email": ident}).scalars())
+        curies = _preferred_persons(db, _SQL_PERSONS_BY_EMAIL, {"email": ident})
         if not curies:
             raise HTTPException(status_code=422, detail=f"Unknown email: {identifier!r}.")
         if len(curies) > 1:
@@ -253,9 +271,10 @@ def map_to_user_id(identifier: str, db: Session) -> str:
 
     # 6) name (full display_name or initials+last), when only one person has it.
     # Since SCRUM-6995 every person is an agent, so a curator's name can be shared
-    # with an imported WB/SGD person: refuse to guess instead of recording the
-    # change under a new automation agent named after them.
-    named = sorted(set(db.execute(_SQL_PERSONS_BY_NAME, {"id_raw": ident}).scalars()))
+    # with an imported WB/SGD person: the curator (a login) wins, and when that
+    # still leaves several, refuse to guess instead of recording the change under
+    # a new automation agent named after them.
+    named = _preferred_persons(db, _SQL_PERSONS_BY_NAME, {"id_raw": ident})
     if len(named) > 1:
         raise HTTPException(
             status_code=422,
@@ -303,9 +322,9 @@ def resolve_named_agent(identifier: str, db: Session, field: str = "updated_by")
     if _CURIE_RE.match(ident):
         pass  # an unknown person curie or cross reference
     elif "@" in ident:
-        curies = list(db.execute(_SQL_PERSONS_BY_EMAIL, {"email": ident}).scalars())
+        curies = _preferred_persons(db, _SQL_PERSONS_BY_EMAIL, {"email": ident})
     else:
-        curies = list(db.execute(_SQL_PERSONS_BY_NAME, {"id_raw": ident}).scalars())
+        curies = _preferred_persons(db, _SQL_PERSONS_BY_NAME, {"id_raw": ident})
     if not curies:
         raise HTTPException(
             status_code=422,
@@ -338,7 +357,7 @@ def resolve_named_person(identifier: str, db: Session, field: str = "created_by"
     if curie:
         return _person_agent(db, curie), curie
     if "@" in ident:
-        curies = list(db.execute(_SQL_PERSONS_BY_EMAIL, {"email": ident}).scalars())
+        curies = _preferred_persons(db, _SQL_PERSONS_BY_EMAIL, {"email": ident})
         if len(curies) == 1:
             return _person_agent(db, curies[0]), curies[0]
         if len(curies) > 1:
@@ -393,10 +412,9 @@ def map_to_existing_user_id(identifier: str, db: Session) -> Optional[str]:
 
     Unlike map_to_user_id, an unknown EMAIL or person curie, or a name several
     persons share, also returns None here (there it raises 422) -- all
-    no-match outcomes look the same to a
-    caller of this helper. A real person named by curie, cross reference or
-    email does get an agent if they have none: that is the person, not a
-    made-up user.
+    no-match outcomes look the same to a caller of this helper. A real person
+    named by curie, cross reference, email or name resolves to that person,
+    which is its own agent (SCRUM-6995), not a made-up user.
     """
     try:
         mapped = map_to_user_id(identifier, db)

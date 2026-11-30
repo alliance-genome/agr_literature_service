@@ -198,6 +198,44 @@ def test_register_cognito_user_records_roles_of_preregistered_person(db):  # noq
     assert db.get(PersonModel, person.person_id).mod_roles == ["WBCurator"]
 
 
+def test_passive_registration_records_roles_of_an_existing_person(db):  # noqa
+    """Review: every person is an agent now, so an observer whose person already exists
+    (pre-registered, or an imported person with that email) is found by the lookup; the
+    passive registration must still record their Cognito roles."""
+    from unittest.mock import patch
+    from sqlalchemy.orm import sessionmaker
+    from agr_literature_service.api.models import PersonEmailModel
+    person = _person(db, "AGRKB:AGENT-TEST-OBSERVER")
+    db.add(PersonEmailModel(person_id=person.person_id, email_address="agent.test.observer@example.org"))
+    db.commit()
+    observer = {"token_type": "id", "cognito:groups": ["FlyBaseObserver"],
+                "email": "agent.test.observer@example.org"}
+    user_mod._registered_emails.discard("agent.test.observer@example.org")
+    try:
+        with patch("agr_literature_service.api.database.main.SessionLocal",
+                   sessionmaker(bind=db.get_bind())):
+            user_mod.ensure_cognito_user_registered(observer)
+    finally:
+        user_mod._registered_emails.discard("agent.test.observer@example.org")
+    db.expire_all()
+    assert db.get(PersonModel, person.person_id).mod_roles == ["FlyBaseObserver"]
+
+
+def test_login_email_shared_with_an_imported_person_is_the_curator(db):  # noqa
+    from agr_literature_service.api.models import PersonEmailModel
+    imported = _person(db, "AGRKB:AGENT-TEST-SHARED-IMPORTED")
+    curator = PersonModel(display_name="Agent Test Shared Curator", curie="AGRKB:AGENT-TEST-SHARED-CURATOR",
+                          mod_roles=["WBCurator"])
+    db.add(curator)
+    db.flush()
+    for person in (imported, curator):
+        db.add(PersonEmailModel(person_id=person.person_id, email_address="agent.test.shared@example.org"))
+    db.commit()
+    user_mod.set_global_user_from_cognito(db, {"token_type": "id", "cognito:groups": ["WBCurator"],
+                                               "email": "Agent.Test.Shared@example.org"})
+    assert (get_current_agent_id(), get_global_user_id()) == (curator.person_id, "AGRKB:AGENT-TEST-SHARED-CURATOR")
+
+
 def test_merge_agent_into(db):  # noqa
     from agr_literature_service.api.crud.agent_crud import merge_agent_into
     person = _person(db, "AGRKB:AGENT-TEST-MERGE")

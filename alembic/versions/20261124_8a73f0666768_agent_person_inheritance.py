@@ -198,7 +198,8 @@ def _fill_agent_rows() -> None:
              'SELECT m.agent_id, m.person_id FROM person_agent_map m JOIN person p ON p.id = m.person_id '
              'WHERE NOT EXISTS (SELECT 1 FROM agent a WHERE a.person_id = m.person_id)')
     moved = ', '.join(f'{name} = p.{name}' for name in MOVED_NAMES)
-    _execute('person agents', f"UPDATE agent a SET agent_type = 'person', {moved} FROM person p WHERE p.id = a.person_id")
+    _execute('person agents',
+             f"UPDATE agent a SET agent_type = 'person', {moved} FROM person p WHERE p.id = a.person_id")
     _execute('automation agents',
              f"UPDATE agent SET agent_type = 'automation', display_name = automation_username, "
              f"date_created = {UTC_NOW}, date_updated = {UTC_NOW}, "
