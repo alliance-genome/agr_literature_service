@@ -94,7 +94,8 @@ def test_attribute_to_retraction_source(db):  # noqa
                           association_value="ATP:0000236")
         # not selected: a partially retracted paper, and a "won't curate" without the retracted tag
         partial = _status(db, partially_retracted, mod_b, PIPELINE, abc_b)
-        other_tag = _status(db, fully_retracted, mod_b, PIPELINE, abc_b, curation_tag="ATP:0000226")
+        other_tag = _status(db, _retracted_reference(db, "AGRKB:RTR6456-5", "ATP:0000348"), mod_b, PIPELINE,
+                            abc_b, curation_tag="ATP:0000226")
 
         set_global_user_id(db, "SCRUM-6456_attribute_retraction_curation_status")
         # a dry run counts and writes nothing
