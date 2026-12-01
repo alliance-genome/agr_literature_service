@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 from agr_literature_service.api import database
 from agr_literature_service.api.crud import person_crud, person_cross_reference_crud
 from agr_literature_service.api.schemas import (
+    AuthorCandidatesRequest,
+    AuthorCandidatesShow,
     PersonSchemaCreate,
     PersonSchemaUpdate,
     PersonSchemaShow,
@@ -116,6 +118,23 @@ def get_by_name(
     Implement the matching strategy (exact/ILIKE) inside person_crud.
     """
     return person_crud.find_by_name(db, name)
+
+
+@router.post(
+    "/candidates_for_authors",
+    response_model=List[AuthorCandidatesShow],
+    status_code=status.HTTP_200_OK,
+)
+def candidates_for_authors(
+    request: AuthorCandidatesRequest,
+    user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
+    db: Session = db_session,
+):
+    """
+    Ranked possible persons for up to 50 authors of one reference, in request order,
+    each with the reasons it was suggested (SCRUM-6571). Read-only.
+    """
+    return person_crud.candidates_for_authors(db, request.author_ids, limit=request.limit)
 
 
 @router.delete("/{curie_or_person_id}", status_code=status.HTTP_204_NO_CONTENT)
