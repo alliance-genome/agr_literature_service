@@ -30,7 +30,7 @@ PIPELINE = "pubmed_search_new_references"
 
 
 def _mod(db, abbreviation):  # noqa
-    mod = ModModel(abbreviation=abbreviation, short_name=abbreviation, full_name="SCRUM-6456 test MOD")
+    mod = ModModel(abbreviation=abbreviation, short_name=abbreviation, full_name=f"SCRUM-6456 test MOD {abbreviation}")
     db.add(mod)
     db.commit()
     abc = TagSourceModel(source_evidence_assertion="ATP:0000036", source_method=script.ABC_SOURCE_METHOD,
