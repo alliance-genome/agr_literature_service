@@ -1194,10 +1194,9 @@ class TestTopicEntityTag:
     def test_patch_keeps_resolvable_updated_by(self, db, test_topic_entity_tag, auth_headers):  # noqa
         """Counterpart to test_patch_drops_unresolvable_updated_by: an
         updated_by that resolves to an existing users row is still honored.
-        The target user must differ from the tag's current updated_by
-        (WBPerson1): patching in an equal value reads as unchanged at flush
-        time, so the audit listener would stamp the authenticated user and
-        the assertion couldn't tell honored from dropped."""
+        The target user differs from the tag's current updated_by (WBPerson1),
+        so the assertion can tell honored from dropped; the equal-value case is
+        test_patch_keeps_unchanged_audit_fields."""
         from agr_literature_service.api.models.user_model import UserModel
         # agents survive the per-test cleanup, so get-or-create this seed
         # user to keep the suite re-runnable against a persistent DB.
@@ -1212,6 +1211,39 @@ class TestTopicEntityTag:
         tag = db.query(TopicEntityTagModel).filter(
             TopicEntityTagModel.topic_entity_tag_id == test_topic_entity_tag.new_tet_id).one()
         assert tag.updated_by == "WBPerson2"
+
+    def test_patch_keeps_unchanged_audit_fields(self, db, test_topic_entity_tag, auth_headers):  # noqa
+        """SCRUM-7036: a PATCH that re-sends the tag's current updated_by and
+        date_updated keeps them. An equal value used to read as unchanged, so
+        the tag got the authenticated user and now (the ACKnowledge sync's
+        note updates)."""
+        with TestClient(app) as client:
+            before = client.get(f"/topic_entity_tag/{test_topic_entity_tag.new_tet_id}",
+                                headers=auth_headers).json()
+            response = client.patch(f"/topic_entity_tag/{test_topic_entity_tag.new_tet_id}",
+                                    headers=auth_headers,
+                                    json={"note": "note only", "updated_by": before["updated_by_user_id"],
+                                          "date_updated": before["date_updated"]})
+            assert response.status_code == status.HTTP_200_OK
+            after = client.get(f"/topic_entity_tag/{test_topic_entity_tag.new_tet_id}",
+                               headers=auth_headers).json()
+        assert after["note"] == "note only"
+        assert after["updated_by_user_id"] == before["updated_by_user_id"]
+        assert after["date_updated"] == before["date_updated"]
+
+    def test_patch_without_audit_fields_stamps_the_caller(self, db, test_topic_entity_tag, auth_headers):  # noqa
+        """The counterpart: a PATCH that leaves updated_by / date_updated out
+        still stamps the authenticated user and now."""
+        with TestClient(app) as client:
+            before = client.get(f"/topic_entity_tag/{test_topic_entity_tag.new_tet_id}",
+                                headers=auth_headers).json()
+            response = client.patch(f"/topic_entity_tag/{test_topic_entity_tag.new_tet_id}",
+                                    headers=auth_headers, json={"note": "stamped"})
+            assert response.status_code == status.HTTP_200_OK
+            after = client.get(f"/topic_entity_tag/{test_topic_entity_tag.new_tet_id}",
+                               headers=auth_headers).json()
+        assert after["updated_by_user_id"] != before["updated_by_user_id"]
+        assert after["date_updated"] > before["date_updated"]
 
     def test_destroy(self, test_topic_entity_tag, auth_headers):  # noqa
         with TestClient(app) as client:
