@@ -55,6 +55,12 @@ class WorkflowTagSchemaShow(WorkflowTagSchemaRelated):
     note: Optional[str] = None
 
 
+class WorkflowTagSchemaPatchResponse(WorkflowTagSchemaShow):
+    """The patched workflow tag, plus warnings for the curator (SCRUM-7000: a conflict with the
+    curator "no genetic data" verdict)."""
+    warnings: List[str] = []
+
+
 class WorkflowTagSchemaUpdate(BaseModel):
     """Schema for updating a workflow tag: only its note and curation tag (SCRUM-6845); its status
     changes through /workflow_tag/transition_to_workflow_status."""
