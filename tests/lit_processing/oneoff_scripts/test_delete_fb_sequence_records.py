@@ -91,6 +91,11 @@ def test_clean_record_is_deleted_with_everything_attached(db, populate_test_mod_
     assert db.execute(text("SELECT count(*) FROM reference_mod_referencetype WHERE reference_id IS NULL")
                       ).scalar() == 0
     assert db.get(CitationModel, citation_id) is None
+    # deleted through the ORM, so the version tables record the deletions (operation_type 2 = delete)
+    for table in ("reference_version", "author_version", "workflow_tag_version"):
+        column = "id" if table == "reference_version" else "reference_id"
+        assert db.execute(text(f"SELECT count(*) FROM {table} WHERE {column} = :rid AND operation_type = 2"),
+                          {"rid": rid}).scalar() == 1, table
     obsolete = db.execute(text("SELECT new_id FROM obsolete_reference_curie WHERE curie = 'AGRKB:SCRUM7037-1'")
                           ).fetchall()
     assert obsolete == [(None,)]
@@ -164,3 +169,49 @@ def test_extra_curie_is_checked_and_deleted_and_a_rerun_finds_nothing(
     rerun = script.run(db, ["AGRKB:SCRUM7037-1"], apply=True, record_obsolete=False,
                        out_dir=str(tmp_path), pause_seconds=0)
     assert rerun == {"candidates": 0, "held": 0, "deleted": 0, "failed": 0}
+
+
+def test_batches_and_a_failed_batch_is_retried_one_at_a_time(db, populate_test_mod_reference_types,  # noqa
+                                                             tmp_path, monkeypatch):
+    mrt = _setup(db)
+    ids = [_record(db, n, mrt) for n in range(1, 6)]
+    bad = ids[2]
+    real_delete_batch = script.delete_batch
+    batches = []
+
+    def delete_batch(db, reference_ids, record_obsolete):  # noqa
+        batches.append(list(reference_ids))
+        if bad in reference_ids:
+            raise RuntimeError("simulated failure")
+        return real_delete_batch(db, reference_ids, record_obsolete)
+
+    monkeypatch.setattr(script, "delete_batch", delete_batch)
+    result = script.run(db, [], apply=True, record_obsolete=True, out_dir=str(tmp_path), pause_seconds=0,
+                        batch_size=2)
+
+    assert result == {"candidates": 5, "held": 0, "deleted": 4, "failed": 1}
+    # batches of 2; the batch holding the bad reference is retried one reference at a time
+    assert batches == [ids[0:2], ids[2:4], [ids[2]], [ids[3]], [ids[4]]]
+    db.expire_all()
+    assert [rid for rid in ids if db.get(ReferenceModel, rid) is not None] == [bad]
+    assert len((tmp_path / "SCRUM-7037_deleted_local.tsv").read_text().splitlines()) == 4
+    assert db.execute(text("SELECT count(*) FROM obsolete_reference_curie")).scalar() == 4
+
+
+def test_workers_split_the_references_between_them(db, populate_test_mod_reference_types, tmp_path):  # noqa
+    mrt = _setup(db)
+    ids = [_record(db, n, mrt) for n in range(1, 6)]
+    evens = [rid for rid in ids if rid % 2 == 0]
+
+    first = script.run(db, [], apply=True, record_obsolete=True, out_dir=str(tmp_path), pause_seconds=0,
+                       worker=0, workers=2)
+    db.expire_all()
+    assert first["deleted"] == len(evens)
+    assert [rid for rid in ids if db.get(ReferenceModel, rid) is not None] == [rid for rid in ids if rid % 2]
+    assert len((tmp_path / "SCRUM-7037_deleted_local_w0.tsv").read_text().splitlines()) == len(evens)
+
+    second = script.run(db, [], apply=True, record_obsolete=True, out_dir=str(tmp_path), pause_seconds=0,
+                        worker=1, workers=2)
+    db.expire_all()
+    assert second["deleted"] == 5 - len(evens)
+    assert all(db.get(ReferenceModel, rid) is None for rid in ids)
