@@ -91,7 +91,7 @@ def _person_agent_ids(db: Session, agent_ids: Set[int]) -> Set[int]:
     if not agent_ids:
         return set()
     return {agent_id for (agent_id,) in db.query(UserModel.user_id).filter(
-        UserModel.user_id.in_(agent_ids), UserModel.person_id.isnot(None))}
+        UserModel.user_id.in_(agent_ids), UserModel.agent_type == "person")}
 
 
 def _matches_row(association: CurationStatusSourceAssociationModel, row: CurationStatusModel) -> bool:
