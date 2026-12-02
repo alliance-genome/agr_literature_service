@@ -250,10 +250,10 @@ class TestCandidatesForAuthors:
         assert candidate.coauthor_papers == 1
         assert candidate.prior_links == 1
 
-    def test_name_prefix_ranks_with_initials_not_above_them(self, db):  # noqa
-        # Romanized Chinese given names share letters without being the same name
-        # (Xi, Xiao, Xiaofei), so a prefix match is no stronger than an initial: the
-        # person with co-author history must come first.
+    def test_name_prefix_ranks_above_an_initial(self, db):  # noqa
+        # Curators chose (SCRUM-6571) to keep a partial first name (Chris/Christopher,
+        # Xiao/Xiaofei) above a bare initial, even against co-author history, though
+        # pinyin names can share letters without being the same name.
         xiao = _person(db, "AGRKB:P6571-70", "Wang", first_name="Xiao")
         x_wang = _person(db, "AGRKB:P6571-71", "Wang", first_name="X")
         coauthor = _person(db, "AGRKB:P6571-72", "Roe", first_name="Rick")
@@ -266,8 +266,9 @@ class TestCandidatesForAuthors:
 
         result = _only(apm.candidates_for_authors(db, [author_id]))
 
-        assert [c.person_id for c in result.candidates] == [x_wang, xiao]
+        assert [c.person_id for c in result.candidates] == [xiao, x_wang]
         assert "name_prefix" in _by_person(result)[xiao].reasons
+        assert "name_initial" in _by_person(result)[x_wang].reasons
 
     def test_same_initial_different_first_name_is_listed_last(self, db):  # noqa
         # Curators asked to see every same-initial person (SCRUM-6571): a first name

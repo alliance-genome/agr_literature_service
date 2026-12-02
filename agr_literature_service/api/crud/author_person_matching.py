@@ -224,10 +224,11 @@ def evaluate_email(db: Session, author_ids: Optional[List[int]] = None,
 # never a candidate.
 NAME_LEVELS = ("name_full", "name_prefix", "name_initial", "surname_only", "name_differs")
 
-# How much each level counts in the ranking. A prefix counts no more than an initial:
-# in romanized Chinese, Xi, Xiao and Xiaofei are different names, so "Xiaofei" starting
-# with "Xiao" says no more than the shared X. The other signals order those people.
-_LEVEL_RANK = {"name_full": 0, "name_prefix": 1, "name_initial": 1, "surname_only": 2, "name_differs": 3}
+# How much each level counts in the ranking, in NAME_LEVELS order. Curators chose
+# (SCRUM-6571) to rank a prefix (Chris / Christopher) above a bare initial, knowing
+# that romanized Chinese names can share letters without being the same name
+# (Xia / Xiangmin); the "first name partly matches" badge lets them weigh it.
+_LEVEL_RANK = {level: rank for rank, level in enumerate(NAME_LEVELS)}
 
 # Sort tiers: an ORCID/email match the weekly job would link, one it refused, a name match.
 _TIER_ACCEPTED, _TIER_REJECTED, _TIER_NAME = 0, 1, 2
