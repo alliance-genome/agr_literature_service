@@ -116,8 +116,7 @@ def edited_by_curator(db, row):
     """True when a person, not an automation (loader, backfill), last edited the row."""
     if row.updated_by_id is None:
         return False
-    return db.query(UserModel.person_id).filter(
-        UserModel.user_id == row.updated_by_id, UserModel.person_id.isnot(None)).first() is not None
+    return db.query(UserModel.agent_type).filter(UserModel.id == row.updated_by_id).scalar() == "person"
 
 
 def fetch_xml(session, url) -> Optional[str]:

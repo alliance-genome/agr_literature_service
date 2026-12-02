@@ -7,7 +7,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 from agr_literature_service.api.models import CrossReferenceModel, ModModel, PersonModel, ReferenceModel, \
-    ReferencefileModAssociationModel, ReferencefileModel, UserModel
+    ReferencefileModAssociationModel, ReferencefileModel
 from agr_literature_service.api.user import set_global_user_id
 from ...fixtures import db  # noqa
 
@@ -107,15 +107,13 @@ def test_only_a_curator_edit_is_skipped(db):  # noqa
     assert row.updated_by == "load_sgd_PMC_OA_metadata"
     assert edited_by_curator(db, row) is False
 
+    # a person is itself an agent (SCRUM-6995)
     person = db.query(PersonModel).filter(PersonModel.curie == "AGRKB:APS-CURATOR").one_or_none()
     if person is None:
         person = PersonModel(display_name="A Curator", curie="AGRKB:APS-CURATOR")
         db.add(person)
         db.flush()
-        db.add(UserModel(person_id=person.person_id))
-        db.flush()
-    curator = db.query(UserModel).filter(UserModel.person_id == person.person_id).one()
-    row.updated_by_id = curator.user_id
+    row.updated_by_id = person.id
     db.commit()
     assert edited_by_curator(db, row) is True
 
