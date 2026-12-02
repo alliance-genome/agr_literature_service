@@ -250,20 +250,23 @@ def show_sort_result(references, mod_abbreviation, db):
         for reference in references]
 
 
-def show_prepublication_pipeline(mod_abbreviation, count, db: Session):
-    query_ref_mod_curatability = db.query(
-        WorkflowTagModel
-    ).filter(
-        WorkflowTagModel.workflow_tag_id.in_(['ATP:0000103', 'ATP:0000104', 'ATP:0000106'])
+def get_references_with_curatability(mod_abbreviation, db: Session) -> List[int]:
+    """Ids of the references that have a curatability workflow tag (ATP:0000103/104/106) for this MOD."""
+    # Join through the tag's own MOD (SCRUM-6882): joining mod_corpus_association, which nothing
+    # linked to workflow_tag, made a cartesian product and ignored the MOD of the tag.
+    rows = db.query(
+        WorkflowTagModel.reference_id
     ).join(
-        ModCorpusAssociationModel.mod
+        WorkflowTagModel.mod
     ).filter(
+        WorkflowTagModel.workflow_tag_id.in_(['ATP:0000103', 'ATP:0000104', 'ATP:0000106']),
         ModModel.abbreviation == mod_abbreviation
-    )
-    wfts = query_ref_mod_curatability.all()
-    references_with_curatability = []
-    for wft in wfts:
-        references_with_curatability.append(wft.reference_id)
+    ).distinct().all()
+    return [row.reference_id for row in rows]
+
+
+def show_prepublication_pipeline(mod_abbreviation, count, db: Session):
+    references_with_curatability = get_references_with_curatability(mod_abbreviation, db)
 
     query_prepub_references = db.query(
         ReferenceModel

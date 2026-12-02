@@ -91,6 +91,9 @@ EXTRA_TEST_TERMS = ('ATP:0000061', 'ATP:0000062', 'ATP:0000110',
                     # gene extraction failed (SCRUM-6828) and the other tags those tests set directly
                     'ATP:0000358', 'ATP:0000402', 'ATP:0000207', 'ATP:0000208', 'ATP:0000216', 'ATP:0000226',
                     'ATP:0000304', 'ATP:0000355', 'ATP:0000010', 'ATP:0000220', 'ATP:0000239',
+                    # curatability tags show_prepublication_pipeline filters on (SCRUM-6882 sort_crud test;
+                    # ATP:0000103 is listed above)
+                    'ATP:0000104', 'ATP:0000106',
                     # WB curation status form topics and statuses (SCRUM-6456 one-off test)
                     'ATP:0000011', 'ATP:0000012', 'ATP:0000013', 'ATP:0000014', 'ATP:0000036', 'ATP:0000236',
                     # source_evidence_assertion values (SCRUM-6720 tag_source): ECO terms tests and code use
