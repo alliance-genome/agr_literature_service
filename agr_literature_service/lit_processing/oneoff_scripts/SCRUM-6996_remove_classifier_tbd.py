@@ -45,7 +45,7 @@ BATCH_SIZE = 100
 # with no person) and never changed by anyone else since
 TBD_TAGS = text(
     "SELECT w.id, r.curie, "
-    "       (a.person_id IS NULL AND w.updated_by_id IS NOT DISTINCT FROM w.created_by_id) AS removable "
+    "       (a.agent_type IS DISTINCT FROM 'person' AND w.updated_by_id IS NOT DISTINCT FROM w.created_by_id) AS removable "
     "FROM workflow_tag w "
     "JOIN mod m ON m.id = w.mod_id "
     "JOIN reference r ON r.id = w.reference_id "
