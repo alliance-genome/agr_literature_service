@@ -69,6 +69,9 @@ text_conversion_process_atp_id = "ATP:0000161"
 # into the API or cron conversion processes.
 _suppress_upload_guardrails = False
 
+# Files an author submitted to a MOD (e.g. FlyBase datasets), kept as sent
+USER_SUBMITTED_FILE_CLASS = "user_submitted"
+
 
 def set_suppress_upload_guardrails(value: bool) -> None:
     """Toggle suppression of file_upload()'s interactive-upload guardrails: the
@@ -657,7 +660,12 @@ def file_upload(db: Session, metadata: dict, file: UploadFile, upload_if_already
     reference's other main PDFs nor queues text conversion. Per call, unlike
     the process-wide _suppress_upload_guardrails, so the API can use it for one
     request (archive uploads, SCRUM-6633) without affecting concurrent uploads.
+
+    A user_submitted file (data an author sent the MOD) is not the paper's text:
+    it always skips the post-upload actions, so it never moves the reference's
+    file-upload status, and an archive is stored whole, not unpacked.
     """
+    is_user_submitted = metadata["file_class"] == USER_SUBMITTED_FILE_CLASS
     metadata["reference_curie"] = normalize_reference_curie(db, metadata["reference_curie"])
     if metadata["mod_abbreviation"]:
         inCorpus = check_if_paper_in_corpus(db, metadata["reference_curie"], metadata["mod_abbreviation"])
@@ -695,7 +703,7 @@ def file_upload(db: Session, metadata: dict, file: UploadFile, upload_if_already
                                 detail="File already converted to text, use UI if you really need to replace the file.")
 
     created_referencefiles = []
-    if metadata["file_extension"] in ["tgz", "tar.gz"]:
+    if metadata["file_extension"] in ["tgz", "tar.gz"] and not is_user_submitted:
         temp_dir = tempfile.mkdtemp()
         file_tar = tarfile.open(fileobj=file.file)
         file_tar.extractall(temp_dir)
@@ -727,10 +735,10 @@ def file_upload(db: Session, metadata: dict, file: UploadFile, upload_if_already
     else:
         created_referencefiles.append(file_upload_single(db, metadata, file))
     mod_abbreviation = metadata["mod_abbreviation"] if "mod_abbreviation" in metadata else None
-    if _suppress_upload_guardrails or skip_post_upload_actions:
-        # Auxiliary upload (e.g. figure-metadata sidecar) or archive upload:
-        # persist the file but do not move the reference's workflow status or
-        # prune its main PDFs.
+    if _suppress_upload_guardrails or skip_post_upload_actions or is_user_submitted:
+        # Auxiliary upload (e.g. figure-metadata sidecar), archive upload or
+        # user-submitted file: persist the file but do not move the reference's
+        # workflow status or prune its main PDFs.
         # transition_WFT_for_uploaded_file is normally the committing step, so
         # commit explicitly to guarantee the new referencefile is persisted.
         db.commit()

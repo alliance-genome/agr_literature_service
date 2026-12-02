@@ -5,7 +5,7 @@ from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, DateTime, column
 from sqlalchemy.ext.declarative import declared_attr
 from sqlalchemy.inspection import inspect as sa_inspect
 from sqlalchemy.orm import Session, column_property, deferred
-from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 from sqlalchemy.orm.decl_api import has_inherited_table
 from agr_literature_service.api.user import get_current_agent_id, get_global_user_id, resolve_agent_id
 
@@ -202,6 +202,28 @@ def agent_id_for_label(connection, label):
         if agent_id is not None:
             return agent_id
     return resolve_agent_id(connection, label, allow_create=label in (current, get_default_user_value()))
+
+
+_CALLER_AUDIT_FIELDS = ("updated_by", "date_updated")
+
+
+def _keep_same_value_assignment(target, value, oldvalue, initiator):
+    """An assignment of the value an attribute already has records no change, so
+    _set_updated would stamp the current user and now over an updated_by /
+    date_updated the caller named on purpose (a sync that re-sends them to keep them,
+    the ACKnowledge form naming the author who saves again). Flagging the attribute
+    modified makes it count as set by the caller, as any other value would
+    (SCRUM-7036). The flag lasts until the next flush, like any change."""
+    if value is not None and value == oldvalue:
+        flag_modified(target, initiator.key)
+
+
+@event.listens_for(AuditedModel, "mapper_configured", propagate=True)
+def _listen_for_caller_audit_fields(mapper, class_):
+    for field in _CALLER_AUDIT_FIELDS:
+        attribute = getattr(class_, field, None)
+        if attribute is not None and not event.contains(attribute, "set", _keep_same_value_assignment):
+            event.listen(attribute, "set", _keep_same_value_assignment)
 
 
 def _assigned(target, attribute):

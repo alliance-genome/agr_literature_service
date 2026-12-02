@@ -159,6 +159,49 @@ def test_update_uses_default_user_when_global_unset(db): # noqa
     assert _is_recent(obj.date_updated)
 
 
+def test_update_keeps_audit_fields_assigned_their_current_value(db): # noqa
+    """SCRUM-7036: assigning updated_by / date_updated the value they already
+    have keeps them; it used to read as unchanged, so the update stamped the
+    global user and now."""
+    old_date = _utc_now().replace(microsecond=0) - timedelta(days=30)
+    obj = AuditedDummy(name="hotel", created_by="MANUAL_CREATOR", date_created=old_date)
+    db.add(obj)
+    db.commit()
+    db.refresh(obj)
+
+    set_global_user_id(db, "OTTO")
+    obj.name = "hotel-2"
+    obj.updated_by = obj.updated_by
+    obj.date_updated = obj.date_updated
+    db.commit()
+    db.refresh(obj)
+
+    assert obj.updated_by == "MANUAL_CREATOR"
+    assert obj.date_updated == old_date
+    assert _is_recent(obj.db_date_updated)
+
+
+def test_same_value_assignment_lasts_one_flush(db): # noqa
+    """The kept values cover the flush they were assigned for: a later edit
+    that does not assign them is stamped as usual."""
+    old_date = _utc_now().replace(microsecond=0) - timedelta(days=30)
+    obj = AuditedDummy(name="juliet", created_by="MANUAL_CREATOR", date_created=old_date)
+    db.add(obj)
+    db.commit()
+    db.refresh(obj)
+
+    set_global_user_id(db, "OTTO")
+    obj.updated_by = obj.updated_by
+    obj.date_updated = obj.date_updated
+    db.commit()
+    obj.name = "juliet-2"
+    db.commit()
+    db.refresh(obj)
+
+    assert obj.updated_by == "OTTO"
+    assert _is_recent(obj.date_updated)
+
+
 def test_insert_autocreates_missing_created_by_user(db): # noqa
     """
     An explicit created_by/updated_by that does not yet exist as an agent is

@@ -6,7 +6,8 @@ from sqlalchemy import text
 from agr_literature_service.api.models import CrossReferenceModel, ReferenceModel, \
     ModModel, ModCorpusAssociationModel, MeshDetailModel, \
     ReferenceRelationModel, ReferenceModReferencetypeAssociationModel, \
-    ReferencefileModel, ReferencefileModAssociationModel, WorkflowTagModel
+    ReferencefileModel, ReferencefileModAssociationModel, WorkflowTagModel, \
+    CurationStatusModel, CurationStatusSourceAssociationModel, TagSourceModel
 from agr_literature_service.lit_processing.utils.db_read_utils import \
     get_references_by_curies, get_pmid_to_reference_id
 from agr_literature_service.lit_processing.data_ingest.utils.db_write_utils import \
@@ -19,6 +20,8 @@ from agr_literature_service.lit_processing.data_ingest.utils.db_write_utils impo
     update_title_for_retracted_papers, \
     cleanup_tags_for_one_retracted_paper, \
     cleanup_tags_for_retracted_papers, \
+    RETRACTION_SOURCE_METHOD, RETRACTION_SOURCE_DATA_PROVIDER, \
+    RETRACTION_SOURCE_EVIDENCE_ASSERTION, \
     set_retraction_status, \
     restore_file_upload_workflow_tags, \
     add_zfin_corpus_entry_tags, add_corpus_entry_tags, \
@@ -630,6 +633,87 @@ class TestRetractedPaperFunctions:
         db.commit()
 
         cleanup_tags_for_retracted_papers(db, logger)
+
+    @staticmethod
+    def _retracted_ref_in_one_mod(session, ref_index=0):
+        """A fully retracted reference in exactly one MOD's corpus; returns (ref, mod)."""
+        ref = session.query(ReferenceModel).order_by(ReferenceModel.reference_id).all()[ref_index]
+        ref.retraction_status = 'ATP:0000346'
+        session.query(ModCorpusAssociationModel).filter_by(reference_id=ref.reference_id).delete()
+        mod = session.query(ModModel).order_by(ModModel.mod_id).first()
+        session.add(ModCorpusAssociationModel(reference_id=ref.reference_id, mod_id=mod.mod_id, corpus=True,
+                                              mod_corpus_sort_source='manual_creation'))
+        session.commit()
+        return ref, mod
+
+    @staticmethod
+    def _retraction_associations(session, curation_status_id):
+        return session.query(CurationStatusSourceAssociationModel, TagSourceModel).join(
+            TagSourceModel,
+            TagSourceModel.tag_source_id == CurationStatusSourceAssociationModel.tag_source_id
+        ).filter(
+            CurationStatusSourceAssociationModel.curation_status_id == curation_status_id,
+            TagSourceModel.source_method == RETRACTION_SOURCE_METHOD
+        ).all()
+
+    @patch('agr_literature_service.lit_processing.data_ingest.utils.db_write_utils.get_workflow_tags_from_process')
+    def test_cleanup_new_curation_status_gets_pubmed_retraction_source(self, mock_get_workflow_tags, db, load_sanitized_references):  # noqa
+        """SCRUM-6456: the won't-curate row the cleanup adds is attributed to the MOD's PubMed retraction source."""
+        mock_get_workflow_tags.return_value = ['ATP:0000162', 'ATP:0000163']
+        ref, mod = self._retracted_ref_in_one_mod(db)
+
+        stats = cleanup_tags_for_one_retracted_paper(db, logger, ref.reference_id)
+
+        assert stats['added_curation_status_count'] == 1
+        row = db.query(CurationStatusModel).filter_by(reference_id=ref.reference_id, mod_id=mod.mod_id,
+                                                      topic='ATP:0000002').one()
+        associations = self._retraction_associations(db, row.curation_status_id)
+        assert len(associations) == 1
+        association, source = associations[0]
+        assert (association.curation_status, association.curation_tag) == ('ATP:0000299', 'ATP:0000344')
+        assert source.secondary_data_provider_id == mod.mod_id
+        assert source.data_provider == RETRACTION_SOURCE_DATA_PROVIDER
+        assert source.source_evidence_assertion == RETRACTION_SOURCE_EVIDENCE_ASSERTION
+
+    @patch('agr_literature_service.lit_processing.data_ingest.utils.db_write_utils.get_workflow_tags_from_process')
+    def test_cleanup_updated_curation_status_gets_pubmed_retraction_source(self, mock_get_workflow_tags, db, load_sanitized_references):  # noqa
+        """SCRUM-6456: overwriting an existing status adds the retraction source and leaves other sources alone."""
+        mock_get_workflow_tags.return_value = ['ATP:0000162', 'ATP:0000163']
+        ref, mod = self._retracted_ref_in_one_mod(db)
+        other_source = TagSourceModel(source_evidence_assertion='ATP:0000036', source_method='scrum6456_test_curator',
+                                      data_provider=mod.abbreviation, secondary_data_provider_id=mod.mod_id)
+        db.add(other_source)
+        db.flush()
+        row = CurationStatusModel(reference_id=ref.reference_id, mod_id=mod.mod_id, topic='ATP:0000002',
+                                  curation_status='ATP:0000237')
+        row.source_associations.append(CurationStatusSourceAssociationModel(
+            tag_source_id=other_source.tag_source_id, curation_status='ATP:0000237'))
+        db.add(row)
+        db.commit()
+
+        stats = cleanup_tags_for_one_retracted_paper(db, logger, ref.reference_id)
+
+        assert stats['updated_curation_status_count'] == 1
+        associations = self._retraction_associations(db, row.curation_status_id)
+        assert len(associations) == 1
+        assert (associations[0][0].curation_status, associations[0][0].curation_tag) == \
+            ('ATP:0000299', 'ATP:0000344')
+        other = db.query(CurationStatusSourceAssociationModel).filter_by(
+            curation_status_id=row.curation_status_id, tag_source_id=other_source.tag_source_id).one()
+        assert other.curation_status == 'ATP:0000237'
+
+    @patch('agr_literature_service.lit_processing.data_ingest.utils.db_write_utils.get_workflow_tags_from_process')
+    def test_cleanup_reuses_one_pubmed_retraction_source_per_mod(self, mock_get_workflow_tags, db, load_sanitized_references):  # noqa
+        """SCRUM-6456: a second retracted paper in the same MOD reuses the source instead of adding another."""
+        mock_get_workflow_tags.return_value = ['ATP:0000162', 'ATP:0000163']
+        first_ref, mod = self._retracted_ref_in_one_mod(db, 0)
+        second_ref, _ = self._retracted_ref_in_one_mod(db, 1)
+
+        cleanup_tags_for_one_retracted_paper(db, logger, first_ref.reference_id)
+        cleanup_tags_for_one_retracted_paper(db, logger, second_ref.reference_id)
+
+        assert db.query(TagSourceModel).filter_by(source_method=RETRACTION_SOURCE_METHOD,
+                                                  secondary_data_provider_id=mod.mod_id).count() == 1
 
     @patch('agr_literature_service.lit_processing.data_ingest.utils.db_write_utils.transition_to_workflow_status')
     @patch('agr_literature_service.lit_processing.data_ingest.utils.db_write_utils.get_workflow_tags_from_process')

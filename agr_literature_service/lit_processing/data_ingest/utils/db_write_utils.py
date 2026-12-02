@@ -18,7 +18,8 @@ from agr_literature_service.api.models import ReferenceModel, AuthorModel, \
     CrossReferenceModel, ModCorpusAssociationModel, ModModel, ReferenceRelationModel, \
     MeshDetailModel, ReferenceModReferencetypeAssociationModel, \
     ReferencefileModel, ReferencefileModAssociationModel, WorkflowTagModel, \
-    TopicEntityTagModel, TagSourceModel, CurationStatusModel, UserModel
+    TopicEntityTagModel, TagSourceModel, CurationStatusModel, UserModel, \
+    CurationStatusSourceAssociationModel
 from agr_literature_service.api.crud.utils.patterns_check import check_pattern  # type: ignore
 from agr_literature_service.api.crud.utils.corpus_entry_tags import CORPUS_ENTRY_TAGS
 from agr_literature_service.lit_processing.data_ingest.utils.author_person_status_updates import mark_authors_reloaded
@@ -2049,6 +2050,58 @@ def reverse_retraction_for_one_paper(db, logger, reference_id) -> dict:
         raise
 
 
+# SCRUM-6456: the source the retraction cleanup attributes its curation_status
+# writes to, one per MOD (a tag_source belongs to its secondary_data_provider).
+# ECO:0006156 "documented statement evidence used in automatic assertion": the
+# status follows from PubMed's retraction notice, applied by a script.
+RETRACTION_SOURCE_EVIDENCE_ASSERTION = "ECO:0006156"
+RETRACTION_SOURCE_METHOD = "pubmed_retraction"
+RETRACTION_SOURCE_DATA_PROVIDER = "PubMed"
+RETRACTION_SOURCE_DESCRIPTION = (
+    "Curation status set automatically for papers that PubMed reports as retracted.")
+
+
+def get_or_create_retraction_source(db: Session, mod_id: int) -> TagSourceModel:
+    """Return the MOD's PubMed retraction tag_source, adding it to the session if absent.
+
+    Not committed here: the caller's transaction owns it, so a failed cleanup
+    leaves no source behind. Only the first retraction for each MOD creates it
+    (tag_source_unique guards a duplicate), so the create race is not handled.
+    """
+    source = db.query(TagSourceModel).filter_by(
+        source_evidence_assertion=RETRACTION_SOURCE_EVIDENCE_ASSERTION,
+        source_method=RETRACTION_SOURCE_METHOD,
+        data_provider=RETRACTION_SOURCE_DATA_PROVIDER,
+        secondary_data_provider_id=mod_id,
+    ).one_or_none()
+    if source is None:
+        source = TagSourceModel(
+            source_evidence_assertion=RETRACTION_SOURCE_EVIDENCE_ASSERTION,
+            source_method=RETRACTION_SOURCE_METHOD,
+            data_provider=RETRACTION_SOURCE_DATA_PROVIDER,
+            secondary_data_provider_id=mod_id,
+            validation_type=None,
+            description=RETRACTION_SOURCE_DESCRIPTION,
+        )
+        db.add(source)
+        db.flush()
+    return source
+
+
+def _attribute_to_retraction_source(db: Session, curation_status: CurationStatusModel) -> None:
+    """Record the PubMed retraction source's report on a curation_status row the
+    cleanup just wrote, updating that source's association if it already has one."""
+    source = get_or_create_retraction_source(db, curation_status.mod_id)
+    association = next((a for a in curation_status.source_associations
+                        if a.tag_source_id == source.tag_source_id), None)
+    if association is None:
+        association = CurationStatusSourceAssociationModel(tag_source_id=source.tag_source_id)
+        curation_status.source_associations.append(association)
+    association.curation_status = curation_status.curation_status
+    association.curation_tag = curation_status.curation_tag
+    association.note = curation_status.note
+
+
 def process_retracted_papers(db, logger):
     set_retraction_status(db, logger)
     update_title_for_retracted_papers(db, logger)
@@ -2086,6 +2139,8 @@ def cleanup_tags_for_one_retracted_paper(db, logger, reference_id, commit: bool 
              and add/update curation_status for whole paper (ATP:0000002) with:
                - curation_status: ATP:0000299 (won't curate)
                - curation_tag: ATP:0000344 (retracted)
+             attributed to the MOD's PubMed retraction tag_source (SCRUM-6456);
+             a row that already says "won't curate" is left as it is
 
     Args:
         db: Database session
@@ -2312,18 +2367,19 @@ def cleanup_tags_for_one_retracted_paper(db, logger, reference_id, commit: bool 
                     # Has another curation status (child of ATP:0000230) - update to "won't curate"
                     existing_curation_status.curation_status = wont_curate_status
                     existing_curation_status.curation_tag = retracted_curation_tag
+                    _attribute_to_retraction_source(db, existing_curation_status)
                     stats['updated_curation_status_count'] += 1
             else:
                 # No curation_status exists - insert new
-                db.add(
-                    CurationStatusModel(
-                        reference_id=reference_id,
-                        mod_id=mod_id,
-                        topic=whole_paper_topic,
-                        curation_status=wont_curate_status,
-                        curation_tag=retracted_curation_tag
-                    )
+                new_curation_status = CurationStatusModel(
+                    reference_id=reference_id,
+                    mod_id=mod_id,
+                    topic=whole_paper_topic,
+                    curation_status=wont_curate_status,
+                    curation_tag=retracted_curation_tag
                 )
+                db.add(new_curation_status)
+                _attribute_to_retraction_source(db, new_curation_status)
                 stats['added_curation_status_count'] += 1
 
             logger.info(
