@@ -77,7 +77,12 @@ def get_next_local_curie(subdomain, db):
         rs = db.execute(text("SELECT curie FROM resource order by id desc limit 1"))
     elif subdomain == 'person':
         curie_start = "AGRKB:103"
-        rs = db.execute(text("SELECT curie FROM person order by id desc limit 1"))
+        # by curie, not id: since SCRUM-6995 person.id is the agent id, and the
+        # migration gave persons ids out of curie order
+        rs = db.execute(text(
+            "SELECT curie FROM person WHERE curie ~ '^AGRKB:103[0-9]{12}$' "
+            "order by curie desc limit 1"
+        ))
     elif subdomain == 'laboratory':
         # Laboratory subdomain -> AGRKB:104 (the local fallback reuses the real MATI
         # prefix, matching reference/resource/person). Laboratory.curie is nullable,
