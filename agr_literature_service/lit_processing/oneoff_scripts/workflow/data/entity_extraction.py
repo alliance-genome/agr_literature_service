@@ -49,6 +49,13 @@ ATP:0000401. The WB transitions for the generic allele family are deleted
 below. ATP:0000221 (generic allele family) is reserved for future ZFIN
 allele extraction.
 
+SCRUM-7055: WB has no antibody entity extraction (no model, and "antibody
+extraction needed", ATP:0000175, left the WB subset of ATP on 2026-10-30), so
+the antibody family is no longer created for WB and its WB transitions are
+deleted below. A paper left with an unrun antibody sub-task could never roll
+its entity extraction up to complete. WB antibody string matching
+(ATP:0000366) is a separate process and is unaffected.
+
 This data mirrors the production workflow_transition rows (SCRUM-6596):
 
 - Every WB on_start/on_success/on_failed/on_retry row carries the matching
@@ -77,7 +84,6 @@ TODO:
       'proceed_on_value::reference_type::paper::ATP:0000401',  # classical allele extraction needed
       'proceed_on_value::reference_type::paper::ATP:0000220',  # gene extraction needed
       'proceed_on_value::reference_type::paper::ATP:0000269',  # transgenic allele extraction needed
-      'proceed_on_value::reference_type::paper::ATP:0000175',  # antibody extraction needed
       'proceed_on_value::reference_type::paper::ATP:0000272'   # strain extraction needed
     ]
 
@@ -91,7 +97,7 @@ def get_data(name_to_atp):
     """
     transition_data = []
 
-    for entry in ('entity', 'classical allele', 'antibody', 'gene', 'species', 'strain', 'transgenic allele'):
+    for entry in ('entity', 'classical allele', 'gene', 'species', 'strain', 'transgenic allele'):
         if entry != 'entity':
             # job row: leaf families only (see module docstring)
             item = {
@@ -149,7 +155,10 @@ def get_data(name_to_atp):
     # 219/217 -> 221). Deleting by the "needed" and "in progress" tags covers
     # all six rows without touching anything else that may reference the
     # complete/failed tags.
-    for name in ('allele extraction needed', 'allele extraction in progress'):
+    # Likewise for the WB antibody family (SCRUM-7055): its job row 169 -> 175, the
+    # 175 -> 195 -> 196/188 chain and the on_retry rows 195/188 -> 175
+    for name in ('allele extraction needed', 'allele extraction in progress',
+                 'antibody extraction needed', 'antibody extraction in progress'):
         item = {
             'mod': 'WB',
             'from': name,
