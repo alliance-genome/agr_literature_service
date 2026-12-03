@@ -92,6 +92,28 @@ class TestWorkflowTag:
             assert response.json()["note"] == "checked"
             assert response.json()["curation_tag"] == "ATP:0000208"
 
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_patch_blank_curation_tag_clears_it(self, db, test_workflow_tag, auth_headers, blank): # noqa
+        """A cleared curation tag cell sends '': it is stored as NULL, not '' (SCRUM-7066)."""
+        with TestClient(app) as client:
+            client.patch(url=f"/workflow_tag/{test_workflow_tag.new_wt_id}",
+                         json={"curation_tag": "ATP:0000208"}, headers=auth_headers)
+            response = client.patch(url=f"/workflow_tag/{test_workflow_tag.new_wt_id}",
+                                    json={"curation_tag": blank}, headers=auth_headers)
+            assert response.status_code == status.HTTP_200_OK
+            assert response.json()["curation_tag"] is None
+        db.expire_all()
+        assert db.get(WorkflowTagModel, test_workflow_tag.new_wt_id).curation_tag is None
+
+    def test_create_with_blank_curation_tag_stores_null(self, db, test_reference, test_mod, auth_headers): # noqa
+        with TestClient(app) as client:
+            response = client.post(url="/workflow_tag/", headers=auth_headers,
+                                   json={"reference_curie": test_reference.new_ref_curie,
+                                         "mod_abbreviation": test_mod.new_mod_abbreviation,
+                                         "workflow_tag_id": "ATP:0001111", "curation_tag": ""})
+            assert response.status_code == status.HTTP_201_CREATED
+        assert db.get(WorkflowTagModel, response.json()).curation_tag is None
+
     @pytest.mark.parametrize("field, value", [("workflow_tag_id", "ATP:0003333"), ("mod_abbreviation", ""),
                                               ("reference_curie", "AGRKB:101000000000001")])
     def test_patch_ref_wt_refuses_other_fields(self, db, test_workflow_tag, auth_headers, field, value): # noqa
@@ -211,6 +233,35 @@ class TestWorkflowTag:
                 WorkflowTagModel.reference_id == reference.reference_id,
                 WorkflowTagModel.mod_id == mod.mod_id).all()
             assert [t.workflow_tag_id for t in tags] == ['ATP:0000275']
+
+    @patch("agr_literature_service.api.crud.ateam_db_helpers.load_name_to_atp_and_relationships",
+           load_name_to_atp_and_relationships_mock)
+    def test_transition_curation_tag_kept_when_absent_and_cleared_when_blank(self, db, test_mod, test_reference,  # noqa
+                                                                              auth_headers):  # noqa
+        """A transition without a curation_tag keeps the tag's current one; '' clears it to NULL,
+        not '' (SCRUM-7066)."""
+        mod = db.query(ModModel).filter(ModModel.abbreviation == test_mod.new_mod_abbreviation).one()
+        db.add(WorkflowTransitionModel(mod=mod, transition_from='ATP:0000273', transition_to='ATP:0000274'))
+        db.add(WorkflowTransitionModel(mod=mod, transition_from='ATP:0000274', transition_to='ATP:0000275'))
+        db.add(WorkflowTransitionModel(mod=mod, transition_from='ATP:0000275', transition_to='ATP:0000274'))
+        reference = db.query(ReferenceModel).filter(ReferenceModel.curie == test_reference.new_ref_curie).one()
+        db.commit()
+
+        def transition(client, atp, **extra):
+            response = client.post(url="/workflow_tag/transition_to_workflow_status", headers=auth_headers,
+                                   json={"curie_or_reference_id": test_reference.new_ref_curie,
+                                         "mod_abbreviation": test_mod.new_mod_abbreviation,
+                                         "new_workflow_tag_atp_id": atp, **extra})
+            assert response.status_code == status.HTTP_200_OK, response.text
+            db.expire_all()
+            tag = db.query(WorkflowTagModel).filter(WorkflowTagModel.reference_id == reference.reference_id,
+                                                    WorkflowTagModel.mod_id == mod.mod_id).one()
+            return tag.workflow_tag_id, tag.curation_tag
+
+        with TestClient(app) as client:
+            assert transition(client, "ATP:0000274", curation_tag="ATP:0000208") == ("ATP:0000274", "ATP:0000208")
+            assert transition(client, "ATP:0000275") == ("ATP:0000275", "ATP:0000208")
+            assert transition(client, "ATP:0000274", curation_tag="") == ("ATP:0000274", None)
 
     @patch("agr_literature_service.api.crud.ateam_db_helpers.load_name_to_atp_and_relationships",
            load_name_to_atp_and_relationships_mock)
