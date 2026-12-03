@@ -24,6 +24,11 @@ ATP:0000182proceed_on_value: 55,389 workflow_tag_version insert rows from 2024-0
 bulk-deleted, so no live row has it. The 2026-10-22 rehearsal missed them because an earlier dry
 run's downgrade had already cleared them. They are mapped to ATP:0000182 (decided 2026-10-28);
 the downgrade does not restore the suffix.
+
+An empty curation_tag ('') means no curation tag: the workflow tag PATCH stored what the UI sent, and
+the UI sends '' for none. Stage had 4 such history rows (2026-11-26 and 11-30, live rows since set to
+ATP:0000207); the 2026-12-03 rehearsal stopped on them. They become a NULL curation_tag_id, and the
+downgrade brings them back as NULL, not ''.
 """
 from alembic import op
 from sqlalchemy import text
@@ -38,6 +43,8 @@ TABLE = 'workflow_tag'
 HISTORY = 'workflow_tag_version'
 # old curie column -> new id column
 COLUMNS = (('workflow_tag_id', 'workflow_tag_term_id'), ('curation_tag', 'curation_tag_id'))
+# columns where '' means no term (a status is never empty, so workflow_tag_id stays strict)
+EMPTY_MEANS_NONE = ('curation_tag',)
 GLUED_ACTION, GLUED_TERM = 'ATP:0000182proceed_on_value', 'ATP:0000182'
 
 
@@ -46,12 +53,13 @@ def _resolve(table: str, column: str, id_column: str) -> None:
     op.execute(f"ALTER TABLE {table} ADD COLUMN {id_column} bigint")
     op.execute(f"UPDATE {table} t SET {id_column} = ot.id FROM ontologyterm ot "
                f"WHERE ot.curie = t.{column} AND ot.ontologytermtype = 'ATPTerm'")
+    value = f"NULLIF({column}, '')" if column in EMPTY_MEANS_NONE else column
     unresolved = op.get_bind().execute(text(
-        f"SELECT {column}, count(*) FROM {table} WHERE {column} IS NOT NULL AND {id_column} IS NULL "
+        f"SELECT {column}, count(*) FROM {table} WHERE {value} IS NOT NULL AND {id_column} IS NULL "
         "GROUP BY 1 ORDER BY 2 DESC")).fetchall()
     if unresolved:
         raise RuntimeError(f"{table}.{column} values that are not ATP terms in ontologyterm: "
-                           + ", ".join(f"{value} ({count})" for value, count in unresolved))
+                           + ", ".join(f"{curie!r} ({count})" for curie, count in unresolved))
 
 
 def upgrade():
