@@ -1,13 +1,40 @@
 from datetime import datetime
 import pytz
 
-from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, DateTime, event, false, select
+from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, DateTime, column, event, false, func, select, table
 from sqlalchemy.ext.declarative import declared_attr
 from sqlalchemy.inspection import inspect as sa_inspect
 from sqlalchemy.orm import Session, column_property, deferred
 from sqlalchemy.orm.attributes import flag_modified, set_committed_value
-from agr_literature_service.api.models.user_model import agent_label_expression
+from sqlalchemy.orm.decl_api import has_inherited_table
 from agr_literature_service.api.user import get_current_agent_id, get_global_user_id, resolve_agent_id
+
+_AGENT = table('agent', column('id'), column('display_name'))
+_PERSON = table('person', column('id'), column('curie'))
+
+# SQL for the label of agent a, with person p LEFT JOINed on p.id = a.id
+AGENT_LABEL_SQL = 'COALESCE(p.curie, a.display_name)'
+
+
+def agent_label_expression(agent_id_column):
+    """Correlated scalar subquery: the label of the agent whose id is agent_id_column --
+    the person's curie, or else the agent's display_name (an automation's name).
+
+    Built on lightweight table clauses rather than the models: it is evaluated while
+    the audited models -- UserModel and PersonModel among them -- are being declared.
+    The aliases keep it from correlating to the outer row when the audited table is
+    agent or person.
+    """
+    agent = _AGENT.alias('label_agent')
+    person = _PERSON.alias('label_person')
+    return (
+        select(func.coalesce(person.c.curie, agent.c.display_name))
+        .select_from(agent.outerjoin(person, person.c.id == agent.c.id))
+        .where(agent.c.id == agent_id_column)
+        .correlate_except(agent, person)
+        .scalar_subquery()
+    )
+
 
 # Internal flag to track if we should skip auto-updating updated_by and date_updated
 # Used during validation operations to prevent changing these fields
@@ -92,68 +119,89 @@ class AuditedModel(object):
     The LinkML-only columns are deferred, so a loaded object carries the same
     attributes as before -- jsonable_encoder(obj) builds many API responses, and
     their schemas forbid extra fields.
+
+    A joined-table subclass of an audited model (PersonModel, AutomationModel under
+    UserModel) gets none of them: it inherits its parent's, which live on the parent
+    table (SCRUM-6995).
     """
     __tablename__ = "audited"
 
-    date_created = Column(
-        DateTime,
-        nullable=False,
-        index=True,
-    )
+    @declared_attr
+    def date_created(cls):
+        if has_inherited_table(cls):
+            return None
+        return Column(DateTime, nullable=False, index=True)
 
-    date_updated = Column(
-        DateTime,
-        nullable=True,
-        index=True,
-    )
+    @declared_attr
+    def date_updated(cls):
+        if has_inherited_table(cls):
+            return None
+        return Column(DateTime, nullable=True, index=True)
 
     @declared_attr
     def created_by_id(cls):
+        if has_inherited_table(cls):
+            return None
         return deferred(Column(BigInteger, ForeignKey('agent.id', name=f'fk_{cls.__tablename__}_created_by_id'[:63]),
-                               nullable=True))
+                               nullable=True, index=True))
 
     @declared_attr
     def updated_by_id(cls):
+        if has_inherited_table(cls):
+            return None
         return deferred(Column(BigInteger, ForeignKey('agent.id', name=f'fk_{cls.__tablename__}_updated_by_id'[:63]),
-                               nullable=True))
+                               nullable=True, index=True))
 
     @declared_attr
     def created_by(cls):
+        if has_inherited_table(cls):
+            return None
         return column_property(agent_label_expression(cls.created_by_id))
 
     @declared_attr
     def updated_by(cls):
+        if has_inherited_table(cls):
+            return None
         return column_property(agent_label_expression(cls.updated_by_id))
 
     @declared_attr
     def db_date_created(cls):
+        if has_inherited_table(cls):
+            return None
         return deferred(Column(DateTime, nullable=True))
 
     @declared_attr
     def db_date_updated(cls):
+        if has_inherited_table(cls):
+            return None
         return deferred(Column(DateTime, nullable=True))
 
     @declared_attr
     def internal(cls):
+        if has_inherited_table(cls):
+            return None
         return deferred(Column(Boolean, nullable=False, default=False, server_default=false()))
 
     @declared_attr
     def obsolete(cls):
         # the tables that had is_obsolete map their own column onto obsolete
-        if 'is_obsolete' in cls.__dict__:
+        if 'is_obsolete' in cls.__dict__ or has_inherited_table(cls):
             return None
         return deferred(Column(Boolean, nullable=False, default=False, server_default=false()))
 
 
 def agent_id_for_label(connection, label):
-    """agent.id for a label; the current user's id is already known."""
+    """agent.id for a label; the current user's id is already known. The current
+    user (or default_user) may be created even during an API request; a label an
+    API client submitted may not (see api.user._api_request)."""
     if label is None:
         return None
-    if label == get_global_user_id():
+    current = get_global_user_id()
+    if label == current:
         agent_id = get_current_agent_id()
         if agent_id is not None:
             return agent_id
-    return resolve_agent_id(connection, label)
+    return resolve_agent_id(connection, label, allow_create=label in (current, get_default_user_value()))
 
 
 _CALLER_AUDIT_FIELDS = ("updated_by", "date_updated")
@@ -203,8 +251,8 @@ def _set_created_and_updated(mapper, connection, target):
     created_by, updated_by = impute_audit_user_ids(
         _assigned(target, 'created_by'), _assigned(target, 'updated_by'), get_default_user_value()
     )
-    # Resolve the labels to agent ids, auto-creating an agent for an explicitly
-    # supplied "created by"/"updated by" name (e.g. from an admin-token tag load)
+    # Resolve the labels to agent ids, auto-creating an agent for a label a script
+    # assigns (never for one an API client submitted, see agent_id_for_label)
     # so it does not violate the foreign key. The current user's id is already
     # known (it is resolved at request setup in set_global_user_*), which keeps
     # the lookup -- and the agent.id sequence burn of ON CONFLICT -- off the hot
@@ -240,7 +288,7 @@ def _set_updated(mapper, connection, target):
     if updated_by is None and not state.attrs.updated_by_id.history.has_changes():
         updated_by = get_global_user_id() or get_default_user_value()
     # Resolve the (possibly caller-supplied) labels to agent ids before the
-    # UPDATE hits the FK constraint, auto-creating unknown ones.
+    # UPDATE hits the FK constraint, auto-creating unknown ones (from scripts only).
     if updated_by is not None:
         target.updated_by_id = agent_id_for_label(connection, updated_by)
     created_by = _assigned(target, 'created_by')
@@ -314,6 +362,6 @@ def audited_columns_sql(model, alias: str) -> str:
              for prop in sa_inspect(model).column_attrs
              if prop.key not in ('created_by', 'updated_by') and not prop.deferred]
     for key in ('created_by', 'updated_by'):
-        parts.append(f'(SELECT COALESCE(a.automation_username, p.curie) FROM agent a '
-                     f'LEFT JOIN person p ON p.id = a.person_id WHERE a.id = {alias}.{key}_id) AS {key}')
+        parts.append(f'(SELECT {AGENT_LABEL_SQL} FROM agent a '
+                     f'LEFT JOIN person p ON p.id = a.id WHERE a.id = {alias}.{key}_id) AS {key}')
     return ', '.join(parts)
