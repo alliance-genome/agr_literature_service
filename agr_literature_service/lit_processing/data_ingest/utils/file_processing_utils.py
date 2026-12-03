@@ -4,7 +4,7 @@ import tarfile
 import gzip
 import shutil
 import time
-from typing import Optional
+from typing import List, Optional, Tuple
 from urllib import request
 from urllib.error import HTTPError
 import datetime
@@ -420,6 +420,45 @@ class ExcludeListUnavailableError(RuntimeError):
         self.mod = mod
         self.url = url
         self.error = error
+
+
+# The root element of a PubMed baseline/update file. From the 2027 baseline it
+# carries namespace declarations (<PubmedArticleSet xmlns:xlink=... xmlns:mml=...>),
+# so it can't be matched as the bare "<PubmedArticleSet>" (SCRUM-7056).
+PUBMED_ARTICLE_SET_START = re.compile(r'<PubmedArticleSet\b[^>]*>')
+PUBMED_PMID = re.compile(r'<PMID Version="1">(\d+)</PMID>')
+
+
+def split_pubmed_file(content: str) -> Tuple[str, str, List[str], str]:
+    """Split a PubMed baseline/update file into (header, root start tag,
+    article records, what follows the last article).
+
+    The header is the XML declaration and DOCTYPE. Each record is the text of
+    one PubmedArticle without its closing tag; the last part holds the
+    DeleteCitation block of an update file.
+    """
+    match = PUBMED_ARTICLE_SET_START.search(content)
+    if match is None:
+        raise ValueError("no <PubmedArticleSet> element in the PubMed file")
+    records = content[match.end():].split("</PubmedArticle>")
+    end_of_content = records.pop()
+    return content[:match.start()], match.group(0), records, end_of_content
+
+
+def get_record_pmid(record: str) -> Optional[str]:
+    """The PMID of an article record: the first <PMID Version="1"> in it is the
+    MedlineCitation's (CommentsCorrections PMIDs come later)."""
+    match = PUBMED_PMID.search(record)
+    return match.group(1) if match else None
+
+
+def get_deleted_pmids(end_of_content: str) -> List[str]:
+    """The PMIDs in the DeleteCitation block after the last article, however
+    the lines are indented."""
+    if "<DeleteCitation>" not in end_of_content:
+        return []
+    block = end_of_content.split("<DeleteCitation>", 1)[1].split("</DeleteCitation>", 1)[0]
+    return PUBMED_PMID.findall(block)
 
 
 def get_pmids_from_exclude_list(mod=None):

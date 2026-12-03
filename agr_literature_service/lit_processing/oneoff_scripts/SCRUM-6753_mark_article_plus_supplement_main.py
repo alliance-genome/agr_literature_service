@@ -24,8 +24,9 @@ load_pmc_metadata, which also skipped the papers SGD loaded from PMC in 2022
 (load_sgd_PMC_OA_metadata), so their article PDF stayed a supplement. Only
 rows a person last edited are skipped now; any automation counts as a loader.
 Rerunning is safe: a reference that already has a PMC main file is not a
-candidate. Europe PMC fails for some articles (HTTP 500 for PMC7846277), so
-the XML now comes from NCBI's PMC efetch when Europe PMC has none.
+candidate. The article XML now comes from NCBI's PMC efetch, under a second
+per article, with Europe PMC as the fallback: Europe PMC took 20-30 seconds
+per article on the stage run and answers HTTP 500 for some (PMC7846277).
 
 Right after each paper is committed it moves the paper's file workflow tag
 to "file uploaded" for its corpus MODs, so a run that stops partway leaves
@@ -135,10 +136,10 @@ def fetch_xml(session, url) -> Optional[str]:
 
 
 def fetch_article_pdf_root(session, pmcid) -> Optional[str]:
-    xml_text = fetch_xml(session, EUROPEPMC_XML_URL.format(pmcid=pmcid))
+    time.sleep(0.4)  # NCBI allows 3 requests a second without an API key
+    xml_text = fetch_xml(session, NCBI_PMC_XML_URL.format(pmc_number=pmcid.replace("PMC", "")))
     if not xml_text or "<supplementary-material" not in xml_text:
-        time.sleep(0.4)  # NCBI allows 3 requests a second without an API key
-        xml_text = fetch_xml(session, NCBI_PMC_XML_URL.format(pmc_number=pmcid.replace("PMC", "")))
+        xml_text = fetch_xml(session, EUROPEPMC_XML_URL.format(pmcid=pmcid))
     return find_article_pdf_root(xml_text) if xml_text else None
 
 
