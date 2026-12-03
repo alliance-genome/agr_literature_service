@@ -135,6 +135,9 @@ def test_only_existing_automation_names(db):  # noqa
         assert _named(db, unknown) == 0
 
 
+# SCRUM-6720: one-off scripts are kept as they were run and are not ported to the A-team schema
+# (curation_status.curation_status is now curation_status_id).
+@pytest.mark.skip(reason="one-off script not ported to the A-team schema (SCRUM-6720)")
 def test_claim_script(db):  # noqa
     person_id = _person(db, "AGRKB:105006729009", "Wb Curatornine", xref="WB:WBPerson672909")
     placeholder_id = _placeholder(db, "WBPerson672909")

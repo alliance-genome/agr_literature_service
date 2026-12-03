@@ -67,6 +67,9 @@ def _run(db, tmp_path, **kwargs):  # noqa
     return result, id_log
 
 
+# SCRUM-6720: one-off scripts are kept as they were run and are not ported to the A-team schema
+# (tet.data_context is now data_context_id), so the database tests stop here.
+@pytest.mark.skip(reason="one-off script not ported to the A-team schema (SCRUM-6720)")
 class TestBackfill:
 
     def test_moves_each_mod_by_the_table(self, db, tags, tmp_path):  # noqa

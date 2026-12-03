@@ -42,7 +42,9 @@ def _add_in_savepoint(db, reference_id, mod_id, atp_id):  # noqa
 
 def _version_rows(db, reference_id, mod_id):  # noqa
     return sorted(row[0] for row in db.execute(
-        text("SELECT workflow_tag_id FROM workflow_tag_version WHERE reference_id = :r AND mod_id = :m"),
+        # SCRUM-6720: the version table stores the tag as an ontologyterm id
+        text("SELECT ot.curie FROM workflow_tag_version v JOIN ontologyterm ot ON ot.id = v.workflow_tag_term_id "
+             "WHERE v.reference_id = :r AND v.mod_id = :m"),
         {"r": reference_id, "m": mod_id}))
 
 

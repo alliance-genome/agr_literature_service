@@ -348,10 +348,10 @@ def get_jobs(db, only_mods: Optional[List[str]] = None, limit: Optional[int] = N
                  AND mca.mod_id = wt.mod_id AND mca.corpus IS TRUE
             LEFT JOIN cross_reference cr ON cr.reference_id = r.id
                  AND cr.curie_prefix = 'PMID' AND cr.obsolete IS FALSE
-            WHERE wt.workflow_tag_id = :needed
+            WHERE wt.workflow_tag_term_id = (SELECT id FROM ontologyterm WHERE curie = :needed)
               AND EXISTS (SELECT 1 FROM workflow_transition tr
                           WHERE tr.mod_id = wt.mod_id
-                            AND tr.transition_to = wt.workflow_tag_id
+                            AND tr.transition_to_id = wt.workflow_tag_term_id
                             AND tr.condition LIKE :job_like)
               {mod_clause}
             GROUP BY wt.id, r.id, r.curie, m.abbreviation, mca.date_created
