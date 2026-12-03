@@ -2,7 +2,7 @@
 
 Reads WormBase's Caltech "oa_data" curation_status export (a public TSV) and, for
 every distinct (ATP topic, reference) pair, creates a WB curation_status row. The
-script has two run modes, mirroring
+script has three run modes; populate and report mirror
 SCRUM-6130_populate_curation_status_from_caltech_positive.py:
 
   --mode populate   (default) INSERT a WB curation_status row for each new
@@ -10,6 +10,10 @@ SCRUM-6130_populate_curation_status_from_caltech_positive.py:
 
   --mode report     Write a read-only, per-ATP-topic report to --output. Never
                     touches the DB.
+
+  --mode purge      DELETE the rows a previous populate loaded, so a newer TSV
+                    can be loaded clean. Dry-run unless --commit is given; does
+                    not read the TSV. See run_purge for which rows qualify.
 
 The source TSV is entry-level (one row per curated entity), so many rows share the
 same (topic, reference); the script collapses them to one curation_status row per
@@ -69,6 +73,11 @@ root (the directory that contains the agr_literature_service package), e.g.:
     env $ENV python $SCRIPT --mode populate
     env $ENV python $SCRIPT --mode populate --commit
 
+    # reload from a newer TSV: purge the previous load (dry-run, then real
+    # delete), then populate again:
+    env $ENV python $SCRIPT --mode purge
+    env $ENV python $SCRIPT --mode purge --commit
+
 (The filename contains a hyphen, so it cannot be run with `python -m`; run the
 file path directly.)
 """
@@ -82,6 +91,7 @@ from collections import defaultdict
 from datetime import datetime
 
 import pytz
+from sqlalchemy.orm import selectinload
 
 from agr_literature_service.api.crud.ateam_db_helpers import map_curies_to_names
 from agr_literature_service.api.models import (
@@ -378,6 +388,85 @@ def run_populate(db, wb_mod_id, tag_source_id, records, not_found_rows,
         logger.info("  DRY RUN -- no rows written. Re-run with --commit to insert.")
 
 
+def purge_skip_reason(row, tag_source_id):
+    """Why a candidate row must be kept, or None if it is still exactly as loaded.
+
+    populate writes date_updated == date_created and updated_by == created_by on
+    both the base row and its one source association, the same status/tag on
+    both, and no note. Any later edit through the API stamps a new date_updated /
+    updated_by, and any other source attaches a second association, so a row
+    that still matches is one nobody has touched since the load.
+    """
+    associations = row.source_associations
+    if len(associations) != 1 or associations[0].tag_source_id != tag_source_id:
+        return "has another source"
+    association = associations[0]
+    for obj in (row, association):
+        if obj.date_updated != obj.date_created or obj.updated_by != obj.created_by:
+            return "edited since load"
+        if obj.note is not None or obj.curation_tag != CURATION_TAG:
+            return "edited since load"
+    if association.curation_status != row.curation_status:
+        return "edited since load"
+    return None
+
+
+def run_purge(db, wb_mod_id, tag_source_id, topics, commit):
+    """Delete the WB curation_status rows a previous populate loaded.
+
+    Candidates are WB rows with a source association to tag_source_id; only
+    those purge_skip_reason clears are deleted, the rest are kept and counted.
+    Deleting a base row deletes its association (cascade="all, delete-orphan"),
+    and going through the ORM records both deletes in the Continuum history.
+    """
+    query = (
+        db.query(CurationStatusModel)
+        .join(CurationStatusModel.source_associations)
+        .filter(
+            CurationStatusModel.mod_id == wb_mod_id,
+            CurationStatusSourceAssociationModel.tag_source_id == tag_source_id,
+        )
+        .options(selectinload(CurationStatusModel.source_associations))
+    )
+    if topics is not None:
+        query = query.filter(CurationStatusModel.topic.in_(sorted(topics)))
+    candidates = query.all()
+    logger.info(f"rows with this tag_source: {len(candidates)}")
+
+    kept = defaultdict(list)
+    to_delete = []
+    for row in candidates:
+        reason = purge_skip_reason(row, tag_source_id)
+        if reason is None:
+            to_delete.append(row)
+        else:
+            kept[reason].append(row)
+
+    deleted = 0
+    if commit:
+        for row in to_delete:
+            db.delete(row)
+            deleted += 1
+            if deleted % BATCH_COMMIT_SIZE == 0:
+                db.commit()
+                logger.info(f"  committed {deleted} deletes so far")
+        db.commit()
+
+    logger.info("")
+    logger.info("=== SUMMARY ===")
+    for reason, rows in sorted(kept.items()):
+        logger.info(f"  KEPT ({reason}): {len(rows)}")
+        for row in rows:
+            logger.info(f"    curation_status_id={row.curation_status_id} "
+                        f"reference_id={row.reference_id} topic={row.topic} "
+                        f"status={row.curation_status} updated_by={row.updated_by}")
+    verb = "DELETED" if commit else "WOULD DELETE"
+    logger.info(f"  {verb} (rows exactly as loaded): {len(to_delete)}")
+    if not commit:
+        logger.info("")
+        logger.info("  DRY RUN -- no rows deleted. Re-run with --commit to delete.")
+
+
 def run_report(total_rows, records, not_found_rows, filtered_out, topics_display,
                tag_source_id, output_file):
     """Write a read-only detailed report grouped by ATP topic."""
@@ -436,6 +525,24 @@ def run_report(total_rows, records, not_found_rows, filtered_out, topics_display
 def main(mode, commit, output_file, topics):
     topics_display = ", ".join(sorted(topics)) if topics is not None else "all"
     logger.info(f"selected topics: {topics_display}")
+    if mode == "purge":
+        db = create_postgres_session(False)
+        try:
+            wb_mod_id = (
+                db.query(ModModel.mod_id)
+                .filter(ModModel.abbreviation == MOD_ABBREVIATION)
+                .scalar()
+            )
+            logger.info(f"WB mod_id: {wb_mod_id}")
+            run_purge(db, wb_mod_id, resolve_tag_source_id(db, wb_mod_id),
+                      topics, commit)
+        except Exception as e:
+            db.rollback()
+            logger.error(f"error during purge, rolled back the current batch: {e}")
+            raise
+        finally:
+            db.close()
+        return
     rows = fetch_tsv_rows()
     db = create_postgres_session(False)
     try:
@@ -461,15 +568,18 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--mode",
-        choices=["populate", "report"],
+        choices=["populate", "report", "purge"],
         default="populate",
         help="populate: insert curation_status rows (dry-run unless --commit); "
-             "report: write a read-only detailed report to --output",
+             "report: write a read-only detailed report to --output; "
+             "purge: delete the rows a previous populate loaded and nobody "
+             "has changed since (dry-run unless --commit)",
     )
     parser.add_argument(
         "--commit",
         action="store_true",
-        help="populate mode only: actually insert rows (default: dry-run, no writes)",
+        help="populate / purge modes: actually insert / delete rows "
+             "(default: dry-run, no writes)",
     )
     parser.add_argument(
         "--output",
@@ -483,8 +593,8 @@ if __name__ == "__main__":
              "(default: all)",
     )
     args = parser.parse_args()
-    if args.commit and args.mode != "populate":
-        parser.error("--commit is only valid with --mode populate")
+    if args.commit and args.mode == "report":
+        parser.error("--commit is only valid with --mode populate or --mode purge")
     if args.topics.strip().lower() == "all":
         topics = None
     else:
