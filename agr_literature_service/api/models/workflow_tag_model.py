@@ -93,7 +93,8 @@ class WorkflowTagModel(AuditedModel, Base):
         )
 
 
+# A blank curation tag ('' is what the UI sends for a cleared cell) means no curation tag (SCRUM-7066).
 register_curie_columns(WorkflowTagModel, {
     "workflow_tag_id": ("workflow_tag_term_id", ("ATPTerm",)),
     "curation_tag": ("curation_tag_id", ("ATPTerm",)),
-})
+}, blank_is_none=("curation_tag",))

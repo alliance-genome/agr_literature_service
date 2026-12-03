@@ -121,7 +121,8 @@ def term_id_for_curie(connection, curie: Optional[str], types: Iterable[str]) ->
     return row.id
 
 
-def register_curie_columns(model, columns: Dict[str, Tuple[str, Tuple[str, ...]]]) -> None:
+def register_curie_columns(model, columns: Dict[str, Tuple[str, Tuple[str, ...]]],
+                           blank_is_none: Iterable[str] = ()) -> None:
     """Resolve curies assigned to model's curie attributes into their id columns.
 
     columns: {curie attribute: (id attribute, allowed ontologytermtypes)}
@@ -134,15 +135,24 @@ def register_curie_columns(model, columns: Dict[str, Tuple[str, Tuple[str, ...]]
 
     The mapping is also kept on the model as __curie_columns__ ({curie attribute: id attribute}),
     which continuum_plugins.CurieLabelPlugin uses to show history changesets as curies.
+
+    blank_is_none: curie attributes where a blank value ('' or whitespace) means no term: it is
+    stored as None instead of failing the lookup (workflow_tag.curation_tag, SCRUM-7066).
     """
     model.__curie_columns__ = {curie_attr: id_attr for curie_attr, (id_attr, _types) in columns.items()}
+    blank_is_none = frozenset(blank_is_none)
+
+    def _value(curie_attr, value):
+        if curie_attr in blank_is_none and isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     def _resolve_at_flush(mapper, connection, target):
         state = sa_inspect(target)
         for curie_attr, (id_attr, types) in columns.items():
             history = state.attrs[curie_attr].history
             if history.added:
-                setattr(target, id_attr, term_id_for_curie(connection, history.added[0], types))
+                setattr(target, id_attr, term_id_for_curie(connection, _value(curie_attr, history.added[0]), types))
             elif history.deleted and not history.unchanged:
                 setattr(target, id_attr, None)
 
@@ -150,7 +160,9 @@ def register_curie_columns(model, columns: Dict[str, Tuple[str, Tuple[str, ...]]
     event.listen(model, 'before_update', _resolve_at_flush)
 
     for curie_attr, (id_attr, types) in columns.items():
-        def _resolve_on_set(target, value, _oldvalue, _initiator, id_attr=id_attr, types=types):
+        def _resolve_on_set(target, value, _oldvalue, _initiator, curie_attr=curie_attr, id_attr=id_attr,
+                            types=types):
+            value = _value(curie_attr, value)
             session = object_session(target)
             if session is None or sa_inspect(target).transient or sa_inspect(target).pending:
                 return value

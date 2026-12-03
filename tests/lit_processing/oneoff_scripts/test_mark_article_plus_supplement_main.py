@@ -125,17 +125,19 @@ def _response(status_code, text=""):
     return response
 
 
-def test_ncbi_xml_when_europe_pmc_fails():
-    # Europe PMC answers 500 for PMC7846277 (SCRUM-7045); NCBI has the article
+def test_ncbi_xml_comes_first():
+    # NCBI answers in under a second; Europe PMC took 20-30 seconds per article on stage
+    session = MagicMock()
+    session.get.return_value = _response(200, ARTICLE_XML)
+    with patch.object(mark_article_plus_supplement_main.time, "sleep"):
+        assert fetch_article_pdf_root(session, "PMC9380774") == "mmc6"
+    assert session.get.call_count == 1
+    assert "db=pmc&id=9380774" in session.get.call_args.args[0]
+
+
+def test_europe_pmc_xml_when_ncbi_fails():
     session = MagicMock()
     session.get.side_effect = [_response(500)] * 3 + [_response(200, ARTICLE_XML)]
     with patch.object(mark_article_plus_supplement_main.time, "sleep"):
         assert fetch_article_pdf_root(session, "PMC7846277") == "mmc6"
-    assert "db=pmc&id=7846277" in session.get.call_args.args[0]
-
-
-def test_europe_pmc_xml_is_used_when_it_has_the_supplements():
-    session = MagicMock()
-    session.get.return_value = _response(200, ARTICLE_XML)
-    assert fetch_article_pdf_root(session, "PMC9380774") == "mmc6"
-    assert session.get.call_count == 1
+    assert "europepmc" in session.get.call_args.args[0]
