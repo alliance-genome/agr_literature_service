@@ -1,12 +1,5 @@
 from typing import Dict
-from sqlalchemy import (
-    Column,
-    Integer,
-    String,
-    DateTime,
-    ForeignKey,
-    Index,
-)
+from sqlalchemy import (BigInteger, Column, String, DateTime, ForeignKey, Index)
 from sqlalchemy.orm import relationship
 from agr_literature_service.api.database.base import Base
 from agr_literature_service.api.database.versioning import enable_versioning
@@ -19,15 +12,15 @@ class PersonInstitutionModel(Base, AuditedModel):
     __tablename__ = "person_institution"
     __versioned__: Dict = {}
 
-    person_institution_id = Column(Integer, primary_key=True, autoincrement=True)
+    person_institution_id = Column('id', BigInteger, primary_key=True, autoincrement=True)
 
     person_id = Column(
-        Integer,
-        ForeignKey("person.person_id", ondelete="CASCADE"),
+        BigInteger,
+        ForeignKey("person.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    person = relationship("PersonModel", back_populates="institutions")
+    person = relationship("PersonModel", back_populates="institutions", foreign_keys="PersonInstitutionModel.person_id")
 
     institution = Column(String(), nullable=False)
 

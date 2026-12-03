@@ -49,7 +49,9 @@ from agr_literature_service.api.crud import workflow_tag_crud  # noqa
 from agr_literature_service.api.crud.workflow_transition_actions.first_pass_curation import (
     set_first_pass_curation_tbd)
 from agr_literature_service.api.crud.workflow_transition_actions.subtask_process import sub_task_complete
+from agr_literature_service.api.crud import ateam_db_helpers
 from agr_literature_service.api.crud.ateam_db_helpers import set_globals
+from agr_literature_service.api.crud.workflow_transition_actions.proceed_on_value import proceed_on_value
 
 test_reference2 = test_reference
 
@@ -66,11 +68,15 @@ def _get_or_create_fb_mod(db_session):
 def mock_load_name_to_atp_and_relationships():
     print("*** LOCAL TWA mock_load_name_to_atp_and_relationships ***")
     workflow_children = {
+        # made-up process sharing ATP:0000141 with file upload, so the tests below can walk
+        # 141 -> ATP:fileuploadinprogress. It comes BEFORE ATP:0000140: the parent map keeps the
+        # last write, so 141's parent stays ATP:0000140, and so does the process-global ATP
+        # cache this mock leaves behind for the next test in the worker (SCRUM-6845).
+        'ATP:fileupload': ['ATP:0000141', 'ATP:fileuploadinprogress', 'ATP:fileuploadcomplete', 'ATP:fileuploadfailed'],
         'ATP:0000177': ['ATP:0000172', 'ATP:0000140', 'ATP:0000165', 'ATP:0000161'],
         'ATP:0000172': ['ATP:0000175', 'ATP:0000174', 'ATP:0000173', 'ATP:0000178'],
         'ATP:0000140': ['ATP:0000141', 'ATP:0000135', 'ATP:0000139', 'ATP:0000134'],
         'ATP:0000161': ['ATP:0000164', 'ATP:0000163', 'ATP:0000162'],
-        'ATP:fileupload': ['ATP:0000141', 'ATP:fileuploadinprogress', 'ATP:fileuploadcomplete', 'ATP:fileuploadfailed'],
         'ATP:0000165': ['ATP:0000166', 'ATP:0000178', 'ATP:0000189', 'ATP:0000169'],
         'ATP:0000166': ['ATP:task1_needed', 'ATP:task2_needed', 'ATP:task3_needed'],
         'ATP:0000178': ['ATP:task1_in_progress', 'ATP:task2_in_progress', 'ATP:task3_in_progress'],
@@ -115,8 +121,8 @@ def workflow_automation_init(db):  # noqa
     print("workflow_automation_init")
     test_data = [
         # [transition_from, transition_to, actions, condition]
-        # ATP:0000141 is file upload needed and hard coded in
-        ["ATP:top", "ATP:0000141", [], None],
+        # "file needed" as a first state comes from the ATP:0000140 -> ATP:0000141 row
+        # tests/conftest.py gives every MOD (SCRUM-6845)
         ["ATP:0000141", "ATP:fileuploadinprogress", [], 'on_start'],
         ["ATP:fileuploadinprogress",
          "ATP:fileuploadcomplete",
@@ -368,7 +374,7 @@ class TestWorkflowTagAutomation:
             }
             response = client.post(url="/workflow_tag/transition_to_workflow_status", json=transition_req,
                                    headers=auth_headers)
-            assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+            assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
             assert response.json().get("detail") == "process_atp_id ATP:MadeUp has NO process."
 
             # Bad mod abbreviation
@@ -399,8 +405,10 @@ class TestWorkflowTagAutomation:
             }
             response = client.post(url="/workflow_tag/transition_to_workflow_status", json=transition_req,
                                    headers=auth_headers)
-            assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-            assert response.json().get("detail") == 'Transition to ATP:fileuploadcomplete not allowed as not initial state.'
+            assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+            assert response.json().get("detail") == (
+                f"ATP:fileuploadcomplete cannot be the first ATP:fileupload state for {mod.abbreviation}: "
+                f"the transition table has no row from ATP:fileupload to it.")
 
     @patch("agr_literature_service.api.crud.ateam_db_helpers.load_name_to_atp_and_relationships",
            load_name_to_atp_and_relationships_mock)
@@ -425,7 +433,7 @@ class TestWorkflowTagAutomation:
             }
             response = client.post(url="/workflow_tag/transition_to_workflow_status", json=automated_req,
                                    headers=auth_headers)
-            assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+            assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
             # a manual transition succeeds
             manual_req = {
@@ -442,6 +450,24 @@ class TestWorkflowTagAutomation:
                 WorkflowTagModel.mod_id == mod.mod_id,
                 WorkflowTagModel.workflow_tag_id == 'ATP:0000332'
             ).first()
+
+    def test_entry_transition_from_workflow_process_exposes_a_directly_set_tag(self, db, auth_headers, test_mod,  # noqa
+                                                                              test_reference):  # noqa
+        """SCRUM-6754: a tag the corpus code sets directly has no real incoming transition; an entry row from
+        ATP:0000177 (workflow process, held by no reference) carries its job condition so get_jobs sees it.
+        The row is of type 'action' (SCRUM-6845): get_jobs reads it, but no transition can fire it."""
+        mod = db.query(ModModel).filter(ModModel.abbreviation == test_mod.new_mod_abbreviation).one()
+        reference = db.query(ReferenceModel).filter(ReferenceModel.curie == test_reference.new_ref_curie).one()
+        db.add(WorkflowTransitionModel(mod=mod, transition_from='ATP:0000177', transition_to='ATP:0000306',
+                                       condition='indexing_priority_job', transition_type='action'))
+        db.add(WorkflowTagModel(reference=reference, mod=mod, workflow_tag_id='ATP:0000306'))
+        db.commit()
+        with TestClient(app) as client:
+            response = client.get(url="/workflow_tag/jobs/indexing_priority_job", headers=auth_headers)
+            assert response.status_code == status.HTTP_200_OK
+            jobs = response.json()
+            assert [(job['job_name'], job['reference_curie'], job['workflow_tag_id']) for job in jobs] == [
+                ('indexing_priority_job', reference.curie, 'ATP:0000306')]
 
     @patch("agr_literature_service.api.crud.ateam_db_helpers.load_name_to_atp_and_relationships",
            load_name_to_atp_and_relationships_mock)
@@ -622,3 +648,104 @@ class TestWorkflowTagAutomation:
             WorkflowTagModel.mod_id == fb.mod_id,
             WorkflowTagModel.workflow_tag_id == 'ATP:0000371'
         ).count() == 1
+
+
+# SCRUM-6597: a tag named explicitly in an action ("...::ATP:0000366") that is a child of a process
+# another action of the same transition seeds ("reference classification"), but is left out of that
+# process's MOD subset, like WB antibody string matching.
+UNLISTED_NEEDED = "ATP:task4_needed"
+
+
+def load_mock_ontology_with_unlisted_needed_tag():
+    mock_load_name_to_atp_and_relationships()
+    children = {atp: list(kids) for atp, kids in ateam_db_helpers.atp_to_children.items()}
+    parents = dict(ateam_db_helpers.atp_to_parent)
+    atp_to_name = dict(ateam_db_helpers.atp_to_name)
+    name_to_atp = dict(ateam_db_helpers.name_to_atp)
+    children["ATP:0000166"].append(UNLISTED_NEEDED)
+    children[UNLISTED_NEEDED] = []
+    parents[UNLISTED_NEEDED] = "ATP:0000166"
+    atp_to_name[UNLISTED_NEEDED] = UNLISTED_NEEDED
+    name_to_atp[UNLISTED_NEEDED] = UNLISTED_NEEDED
+    set_globals(atp_to_name, name_to_atp, children, parents)
+
+
+def mock_get_workflow_tags_without_unlisted(name: str, mod_abbreviation: str):  # noqa
+    # the MOD subset filter leaves UNLISTED_NEEDED out of the "reference classification" expansion
+    results = {"reference classification": ["ATP:0000166", "ATP:task1_needed", "ATP:task2_needed"],
+               UNLISTED_NEEDED: [UNLISTED_NEEDED]}
+    return results[name]
+
+
+class TestProceedOnValueSameTransition:
+
+    def _setup(self, db, auth_headers, test_mod, test_reference):  # noqa
+        load_mock_ontology_with_unlisted_needed_tag()
+        mod = db.query(ModModel).filter(ModModel.abbreviation == test_mod.new_mod_abbreviation).one()
+        reference = db.query(ReferenceModel).filter(ReferenceModel.curie == test_reference.new_ref_curie).one()
+        ref_type = ReferencetypeModel(label="Experimental")
+        db.add(ref_type)
+        db.commit()
+        db.add(ModReferencetypeAssociationModel(referencetype_id=ref_type.referencetype_id, mod_id=mod.mod_id,
+                                                display_order=1))
+        db.commit()
+        with TestClient(app) as client:
+            response = client.post(url="/reference/mod_reference_type/",
+                                   json={"reference_curie": reference.curie, "reference_type": "Experimental",
+                                         "mod_abbreviation": mod.abbreviation},
+                                   headers=auth_headers)
+            assert response.status_code == status.HTTP_201_CREATED
+        trigger = WorkflowTagModel(reference=reference, mod=mod, workflow_tag_id="ATP:0000163")
+        db.add(trigger)
+        db.commit()
+        return mod, reference, trigger
+
+    @staticmethod
+    def _tags(session, reference, mod):
+        return sorted(tag.workflow_tag_id for tag in session.query(WorkflowTagModel).filter(
+            WorkflowTagModel.reference_id == reference.reference_id, WorkflowTagModel.mod_id == mod.mod_id).all())
+
+    @staticmethod
+    def _run_transition_actions(session, trigger):
+        # the actions of one transition run back to back in one session, committed once at the end
+        proceed_on_value(session, trigger, ["reference_type", "Experimental", "reference classification"])
+        proceed_on_value(session, trigger, ["reference_type", "Experimental", UNLISTED_NEEDED])
+        session.commit()
+
+    @patch("agr_literature_service.api.crud.workflow_transition_actions.proceed_on_value.get_workflow_tags_for_mod",
+           mock_get_workflow_tags_without_unlisted)
+    def test_explicit_tag_is_seeded_next_to_its_parent_process(self, db, auth_headers, test_mod, test_reference):  # noqa
+        mod, reference, trigger = self._setup(db, auth_headers, test_mod, test_reference)
+        self._run_transition_actions(db, trigger)
+        tags = self._tags(db, reference, mod)
+        assert {"ATP:0000166", "ATP:task1_needed", "ATP:task2_needed", UNLISTED_NEEDED} <= set(tags)
+        assert tags.count("ATP:0000166") == 1
+
+    @patch("agr_literature_service.api.crud.workflow_transition_actions.proceed_on_value.get_workflow_tags_for_mod",
+           mock_get_workflow_tags_without_unlisted)
+    def test_rerun_does_not_seed_a_process_the_reference_already_has(self, db, auth_headers, test_mod,  # noqa
+                                                                     test_reference):  # noqa
+        mod, reference, trigger = self._setup(db, auth_headers, test_mod, test_reference)
+        db.add(WorkflowTagModel(reference=reference, mod=mod, workflow_tag_id="ATP:0000166"))
+        db.add(WorkflowTagModel(reference=reference, mod=mod, workflow_tag_id="ATP:task1_needed"))
+        db.commit()
+        self._run_transition_actions(db, trigger)
+        tags = self._tags(db, reference, mod)
+        assert tags.count("ATP:0000166") == 1
+        assert "ATP:task2_needed" not in tags
+        assert UNLISTED_NEEDED not in tags
+
+    @patch("agr_literature_service.api.crud.workflow_transition_actions.proceed_on_value.get_workflow_tags_for_mod",
+           mock_get_jobs_to_run)
+    def test_tag_named_by_two_actions_is_added_once(self, db, auth_headers, test_mod, test_reference):  # noqa
+        # a process and one of the children it expands to, named by two actions of the same transition, must
+        # not insert the child twice (uq_workflow_tag_mod_ref_tag would fail the whole transition)
+        mod, reference, trigger = self._setup(db, auth_headers, test_mod, test_reference)
+        proceed_on_value(db, trigger, ["reference_type", "Experimental", "reference classification"])
+        proceed_on_value(db, trigger, ["reference_type", "Experimental", "ATP:task3_needed"])
+        proceed_on_value(db, trigger, ["reference_type", "Experimental", "reference classification"])
+        db.commit()
+        tags = self._tags(db, reference, mod)
+        assert tags.count("ATP:0000166") == 1
+        assert tags.count("ATP:task1_needed") == 1
+        assert tags.count("ATP:task3_needed") == 1

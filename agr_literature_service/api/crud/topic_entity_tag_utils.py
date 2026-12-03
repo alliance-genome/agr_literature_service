@@ -13,7 +13,7 @@ from agr_literature_service.api.crud.ateam_db_helpers import \
     map_curies_to_names, search_ancestors_or_descendants
 from agr_literature_service.api.models import TagSourceModel, \
     ReferenceModel, ModModel, TopicEntityTagModel
-from agr_literature_service.api.user import add_user_if_not_exists
+from agr_literature_service.api.crud.user_utils import map_to_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +62,7 @@ def get_reference_id_from_curie_or_id(db: Session, curie_or_reference_id):
             if reference is not None:
                 reference_id = reference.reference_id
         else:
-            sql_query = "SELECT reference_id FROM cross_reference WHERE curie = :mod_curie AND is_obsolete = False"
+            sql_query = "SELECT reference_id FROM cross_reference WHERE curie = :mod_curie AND obsolete = False"
             row = db.execute(text(sql_query), {
                 'mod_curie': curie_or_reference_id
             }).mappings().fetchone()
@@ -89,10 +89,12 @@ def get_mod_id_from_mod_abbreviation(db: Session, mod_abbreviation: str):
 
 
 def add_audited_object_users_if_not_exist(db: Session, audited_obj: Dict):
-    if "created_by" in audited_obj and audited_obj["created_by"]:
-        add_user_if_not_exists(db, audited_obj["created_by"])
-    if "updated_by" in audited_obj and audited_obj["updated_by"]:
-        add_user_if_not_exists(db, audited_obj["updated_by"])
+    """Resolve the created_by / updated_by an API client submitted to existing agents'
+    labels, in place: a 422 for one that names no agent (map_to_user_id); none is
+    created (PR #1417 review)."""
+    for field in ("created_by", "updated_by"):
+        if audited_obj.get(field):
+            audited_obj[field] = map_to_user_id(audited_obj[field], db)
 
 
 def add_source_obj_to_db_session(db: Session, source: Dict):
@@ -319,12 +321,12 @@ def delete_manual_tets(db: Session, curie_or_reference_id: str, mod_abbreviation
 
     ref = get_reference(db=db, curie_or_reference_id=str(curie_or_reference_id))
     if ref is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"The reference curie or id {curie_or_reference_id} is not in the database")
     reference_id = ref.reference_id
     mod = db.query(ModModel).filter_by(abbreviation=mod_abbreviation).one_or_none()
     if mod is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"The mod abbreviation {mod_abbreviation} is not in the database")
     mod_id = mod.mod_id
     try:
@@ -332,7 +334,7 @@ def delete_manual_tets(db: Session, curie_or_reference_id: str, mod_abbreviation
             DELETE FROM topic_entity_tag
             WHERE reference_id = :reference_id
             AND tag_source_id IN (
-                SELECT tag_source_id
+                SELECT id
                 FROM tag_source
                 WHERE secondary_data_provider_id = :mod_id
                 AND (
@@ -348,7 +350,7 @@ def delete_manual_tets(db: Session, curie_or_reference_id: str, mod_abbreviation
         })
         db.commit()
     except Exception as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"An error occurred when deleting manual tets: {e}")
 
 
@@ -360,12 +362,12 @@ def delete_non_manual_tets(db: Session, curie_or_reference_id: str, mod_abbrevia
 
     ref = get_reference(db=db, curie_or_reference_id=str(curie_or_reference_id))
     if ref is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"The reference curie or id {curie_or_reference_id} is not in the database")
     reference_id = ref.reference_id
     mod = db.query(ModModel).filter_by(abbreviation=mod_abbreviation).one_or_none()
     if mod is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"The mod abbreviation {mod_abbreviation} is not in the database")
     mod_id = mod.mod_id
     try:
@@ -392,7 +394,7 @@ def delete_non_manual_tets(db: Session, curie_or_reference_id: str, mod_abbrevia
         })
         db.commit()
     except Exception as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"An error occurred when deleting non-manual tets: {e}")
 
 
@@ -400,12 +402,12 @@ def has_manual_tet(db: Session, curie_or_reference_id: str, mod_abbreviation: st
 
     ref = get_reference(db=db, curie_or_reference_id=str(curie_or_reference_id))
     if ref is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"The reference curie or id {curie_or_reference_id} is not in the database")
     reference_id = ref.reference_id
     mod = db.query(ModModel).filter_by(abbreviation=mod_abbreviation).one_or_none()
     if mod is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"The mod abbreviation {mod_abbreviation} is not in the database")
     mod_id = mod.mod_id
 
@@ -413,7 +415,7 @@ def has_manual_tet(db: Session, curie_or_reference_id: str, mod_abbreviation: st
         SELECT * FROM topic_entity_tag
         WHERE reference_id = :reference_id
         AND tag_source_id in (
-            SELECT tag_source_id
+            SELECT id
             FROM tag_source
             WHERE secondary_data_provider_id = :mod_id
             AND (
@@ -433,7 +435,7 @@ def has_manual_tet(db: Session, curie_or_reference_id: str, mod_abbreviation: st
 
 def get_user_display_name_map(db: Session, user_ids: Set[str]) -> Dict[str, str]:
     """
-    Return a mapping of users.id -> person.display_name for users who have a non-null person_id.
+    Return a mapping of agent label (person curie) -> the person's display_name (on agent).
     """
     id_to_display_name: Dict[str, str] = {}
     if not user_ids:
@@ -447,11 +449,10 @@ def get_user_display_name_map(db: Session, user_ids: Set[str]) -> Dict[str, str]
     params = {f"uid{i}": ids_list[i] for i in range(len(ids_list))}
 
     sql = text(f"""
-        SELECT u.id AS user_id, p.display_name
-        FROM users u
-        JOIN person p ON p.person_id = u.person_id
-        WHERE u.person_id IS NOT NULL
-          AND u.id IN ({placeholders})
+        SELECT p.curie AS user_id, u.display_name
+        FROM agent u
+        JOIN person p ON p.id = u.id
+        WHERE p.curie IN ({placeholders})
     """)
     for row in db.execute(sql, params).mappings().fetchall():
         id_to_display_name[row["user_id"]] = row["display_name"]

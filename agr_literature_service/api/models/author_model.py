@@ -5,8 +5,8 @@ author_model.py
 
 from typing import Dict
 
-from sqlalchemy import (ARRAY, Boolean, CheckConstraint, Column, ForeignKey,
-                        Index, Integer, String, UniqueConstraint)
+from sqlalchemy import (ARRAY, Boolean, CheckConstraint, Column, ForeignKey, Index, BigInteger, Integer,
+                        String, UniqueConstraint)
 from sqlalchemy.orm import relationship
 
 from agr_literature_service.api.database.base import Base
@@ -21,14 +21,15 @@ class AuthorModel(Base, AuditedModel):
     __versioned__: Dict = {}
 
     author_id = Column(
-        Integer,
+        'id',
+        BigInteger,
         primary_key=True,
         autoincrement=True
     )
 
     reference_id = Column(
-        Integer,
-        ForeignKey("reference.reference_id", ondelete="CASCADE"),
+        BigInteger,
+        ForeignKey("reference.id", ondelete="CASCADE"),
         index=True,
         nullable=False
     )
@@ -72,6 +73,15 @@ class AuthorModel(Base, AuditedModel):
         nullable=True
     )
 
+    # SCRUM-6513: the author's email as PubMed attributes it (extracted from
+    # the author's own AffiliationInfo); reference-level addresses stay in
+    # reference_email.
+    email_address = Column(
+        String(),
+        unique=False,
+        nullable=True
+    )
+
     first_name = Column(
         String(),
         unique=False,
@@ -91,13 +101,13 @@ class AuthorModel(Base, AuditedModel):
     )
 
     person_id = Column(
-        Integer,
-        ForeignKey("person.person_id", ondelete="RESTRICT", name="author_person_id_fkey"),
+        BigInteger,
+        ForeignKey("person.id", ondelete="RESTRICT", name="author_person_id_fkey"),
         index=True,
         nullable=True
     )
 
-    person = relationship("PersonModel")
+    person = relationship("PersonModel", foreign_keys="AuthorModel.person_id")
 
     __table_args__ = (
         CheckConstraint(
@@ -108,6 +118,7 @@ class AuthorModel(Base, AuditedModel):
             "author_order IS NOT NULL OR ("
             "name IS NULL AND first_name IS NULL AND last_name IS NULL "
             "AND first_initial IS NULL AND orcid IS NULL AND affiliations IS NULL "
+            "AND email_address IS NULL "
             "AND COALESCE(first_author, false) = false "
             "AND COALESCE(corresponding_author, false) = false)",
             name="ck_person_only_link_only",

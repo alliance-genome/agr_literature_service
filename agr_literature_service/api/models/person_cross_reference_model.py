@@ -1,5 +1,5 @@
 from typing import Dict
-from sqlalchemy import ARRAY, Boolean, Column, ForeignKey, Integer, String, Index, and_, text
+from sqlalchemy import BigInteger, ARRAY, Boolean, Column, ForeignKey, String, Index, and_, text
 from sqlalchemy.orm import relationship
 from agr_literature_service.api.database.base import Base
 from agr_literature_service.api.database.versioning import enable_versioning
@@ -12,15 +12,18 @@ class PersonCrossReferenceModel(Base, AuditedModel):
     __tablename__ = "person_cross_reference"
     __versioned__: Dict = {}
 
-    person_cross_reference_id = Column(Integer, primary_key=True, autoincrement=True)
+    person_cross_reference_id = Column('id', BigInteger, primary_key=True, autoincrement=True)
     curie = Column(String(), nullable=False, index=True)
     curie_prefix = Column(String(), nullable=False, index=True)
 
-    person_id = Column(Integer, ForeignKey("person.person_id", ondelete="CASCADE"), nullable=True, index=True)
-    person = relationship("PersonModel", back_populates="cross_references")  # <-- match PersonModel name
+    person_id = Column(BigInteger, ForeignKey("person.id", ondelete="CASCADE"), nullable=True, index=True)
+    person = relationship("PersonModel", back_populates="cross_references",
+                          foreign_keys="PersonCrossReferenceModel.person_id")
 
     pages = Column(ARRAY(String), nullable=True)
-    is_obsolete = Column(Boolean, nullable=False, server_default=text("false"))
+    # key='is_obsolete' keeps Continuum's <key>_mod flag on the obsolete_mod column
+    is_obsolete = Column('obsolete', Boolean, key='is_obsolete', nullable=False, default=False,
+                         server_default=text('false'))
 
     __table_args__ = (
         # Uniqueness is enforced only among non-obsolete rows (mirrors the Biblio
@@ -35,6 +38,9 @@ class PersonCrossReferenceModel(Base, AuditedModel):
                                      person_id.isnot(None)))),
         Index("ix_person_xref_person_id", "person_id"),
         Index("ix_person_xref_prefix_curie", "curie_prefix", "curie"),
+        # created_by / updated_by person cross references are matched on lower(curie) (SCRUM-6729)
+        Index("ix_person_xref_lower_curie", text("lower(curie)"),
+              postgresql_where=(is_obsolete.is_(False))),
     )
 
     @property

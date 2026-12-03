@@ -7,7 +7,7 @@ from os import environ, remove
 
 from agr_literature_service.lit_processing.utils.sqlalchemy_utils import create_postgres_session
 from agr_literature_service.lit_processing.data_ingest.utils.file_processing_utils import \
-    download_file
+    download_file, get_record_pmid, split_pubmed_file
 from agr_literature_service.lit_processing.utils.db_read_utils import retrieve_all_pmids
 from agr_literature_service.lit_processing.utils.tmp_files_utils import init_tmp_dir
 
@@ -54,24 +54,23 @@ def download_and_parse_baseline_files(db_session, pmids_all):  # pragma: no cove
         download_file(baselineFileUrl, baselineFile)
         with gzip.open(baselineFile, 'rb') as f_in:
             decompressed_content = f_in.read()
-            records = decompressed_content.decode('utf-8').split("</PubmedArticle>")
-            header = None
+            header, root_tag, records, _end = split_pubmed_file(decompressed_content.decode('utf-8'))
+            header = header.replace('\n', '')
             for record in records:
-                if header is None:
-                    header_lines = record.split("<PubmedArticleSet>")
-                    header = header_lines[0].replace('\n', '')
-                    record = header_lines[1]
-                lines = record.split('\n')
-                for line in lines:
-                    if '<PMID Version="1">' in line:
-                        pmid = line.split('>')[1].split('<')[0]
-                        if pmid in pmids_all:
-                            logger.info(f"generating xml file for PMID:{pmid}")
-                            record = re.sub(r'\s*\n\s*', '', record)
-                            record = record.strip()
-                            with open(xml_path + pmid + ".xml", "w") as f_out:
-                                f_out.write(header + "<PubmedArticleSet>" + record + "</PubmedArticle></PubmedArticleSet>\n")
+                pmid = get_record_pmid(record)
+                if pmid and pmid in pmids_all:
+                    logger.info(f"generating xml file for PMID:{pmid}")
+                    with open(xml_path + pmid + ".xml", "w", encoding="utf-8") as f_out:
+                        f_out.write(pmid_xml(header, root_tag, record))
         remove(baselineFile)
+
+
+def pmid_xml(header, root_tag, record):
+    """One article as a standalone PubMed XML file. The root start tag is kept
+    as in the source file: from the 2027 baseline it declares the mml/xlink
+    namespaces the articles use (SCRUM-7056)."""
+    record = re.sub(r'\s*\n\s*', '', record).strip()
+    return header + root_tag + record + "</PubmedArticle></PubmedArticleSet>\n"
 
 
 def get_baseline_files():

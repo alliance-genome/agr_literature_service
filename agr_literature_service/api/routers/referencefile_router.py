@@ -11,20 +11,20 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 
 from agr_literature_service.api import database
-from agr_literature_service.api.crud import file_conversion_crud, referencefile_crud
+from agr_literature_service.api.crud import file_conversion_crud, referencefile_archive_crud, referencefile_crud
 from agr_literature_service.api.deps import s3_auth
-from agr_cognito_py import get_mod_access
+from agr_cognito_py import get_mod_access, has_mod_access
 from agr_literature_service.api.observer import visibility_mod_access
 from agr_literature_service.api.schemas.file_conversion_schemas import \
     ConversionStatusResponseSchema
 from agr_literature_service.api.schemas.referencefile_schemas import ReferencefileSchemaShow, \
     ReferencefileSchemaUpdate, ReferencefileSchemaRelated, ReferenceFileAllMainPDFIdsSchemaPost, \
-    ReferencefileByMd5MatchSchema
+    ReferencefileByMd5MatchSchema, ReferencefileArchiveUploadSchemaShow
 from agr_literature_service.api.utils.bulk_upload_utils import validate_archive_structure
 from agr_literature_service.api.utils.bulk_upload_manager import upload_manager
 from agr_literature_service.api.utils.bulk_upload_processor import process_bulk_upload_async
 from agr_literature_service.api.user import set_global_user_from_cognito
-from agr_literature_service.api.auth import get_authenticated_user, read_auth_bypass
+from agr_literature_service.api.auth import DEFAULT_BYPASS_USER, get_authenticated_user, read_auth_bypass
 
 logger = logging.getLogger(__name__)
 
@@ -116,14 +116,60 @@ def file_upload(reference_curie: str = None,
         try:
             metadata = json.load(metadata_file.file)
         except JSONDecodeError:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 detail="The provided metadata file is not a valid json file")
     if not metadata or not metadata["reference_curie"] or not metadata["display_name"] or not \
             metadata["file_class"] or not metadata["file_publication_status"]:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail="The provided metadata is not valid")
     created_referencefiles = referencefile_crud.file_upload(db, metadata, file, upload_if_already_converted)
     return [referencefile_crud.show(db, rf.referencefile_id) for rf in created_referencefiles]
+
+
+def require_cognito_curator(user: Optional[Dict[str, Any]], mod_abbreviation: str) -> None:
+    """A real Cognito login (not the IP-bypass default user) with access to the MOD."""
+    if not user or user.get("sub") == DEFAULT_BYPASS_USER["sub"]:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Log in with Cognito to archive files")
+    if not has_mod_access(user, mod_abbreviation):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail=f"Archiving {mod_abbreviation} files needs {mod_abbreviation} curator access")
+
+
+@router.post('/pdf_archive_upload/',
+             status_code=status.HTTP_200_OK,
+             response_model=ReferencefileArchiveUploadSchemaShow)
+def pdf_archive_upload(mod_abbreviation: str,
+                       include_existing: bool = False,
+                       dry_run: bool = False,
+                       file: UploadFile = File(...),  # noqa: B008
+                       user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
+                       db: Session = db_session):
+    """
+    Archive one of a MOD's existing main PDFs in ABC WITHOUT sending the paper
+    to text conversion (SCRUM-6633). Name the file after the MOD's ID for the
+    paper (e.g. FBrf0111489.pdf for FB, WBPaper00031514.pdf for WB); it is
+    matched to the reference through that cross-reference and stored as a
+    main / final PDF of the MOD. The MOD's file-upload status is set to "files
+    uploaded" without running transition actions, and no existing file is
+    deleted. A file that is skipped is reported in `status`, not as an error;
+    a paper with a job in progress (text conversion, classification, entity
+    extraction) still gets a 422, so retry it later.
+
+    - include_existing: also upload when the reference already has a
+      different main PDF of the MOD (skipped by default)
+    - dry_run: report what would happen without writing anything
+
+    Requires a Cognito login with curator access to the MOD.
+
+        curl -X POST 'https://<api>/reference/referencefile/pdf_archive_upload/?mod_abbreviation=FB' \\
+         -H 'Authorization: Bearer <id_token>' \\
+         -F 'file=@FBrf0111489.pdf;type=application/pdf'
+    """
+    require_cognito_curator(user, mod_abbreviation)
+    set_global_user_from_cognito(db, user)
+    return referencefile_archive_crud.archive_upload(db, mod_abbreviation, file,
+                                                     include_existing=include_existing, dry_run=dry_run)
 
 
 @router.get('/download_file/{referencefile_id}',
@@ -203,9 +249,10 @@ def show_all(curie_or_reference_id: str,
             })
 def get_converted(curie_or_reference_id: str,
                   response: Response,
-                  background_tasks: BackgroundTasks,
                   wait: bool = False,
                   overwrite_tei_md: bool = False,
+                  retry: bool = False,
+                  dry_run: bool = False,
                   user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
                   db: Session = db_session):
     """
@@ -215,19 +262,50 @@ def get_converted(curie_or_reference_id: str,
     the resulting file listing once the status is ``converted``.
 
     Re-calling this endpoint acts as a poll: the response surfaces the current
-    conversion state plus ``per_file_progress`` for the most recent job. There
-    is no separate status endpoint — poll this URL for updates.
+    conversion state plus ``per_file_progress`` for the most recent job.
+    Pass ``dry_run=true`` to read the status without ever starting, restarting
+    or running a conversion (SCRUM-6980): see ``not_converted`` below.
 
     Status values returned in the response body:
     - ``converted``: every convertible source has a converted Markdown row
       in the DB (whether produced by this call or a prior one). HTTP 200.
-    - ``running``: a background conversion job is in progress. HTTP 202.
+    - ``running``: a conversion job is queued for, or running in, the conversion
+      worker (SCRUM-6998). HTTP 202.
       Re-call this URL to poll; ``converted_classes`` already lists any rows
       that are done so partial results can be consumed without waiting.
     - ``failed``: the most recent conversion attempt failed. See
       ``error_message`` and ``per_file_progress`` for details. HTTP 200.
+      ``failure_reason`` is ``worker_exited`` when the conversion worker running
+      the job stopped before finishing it several times in a row (asking again
+      restarts it; a single stop is resumed by the next worker on its own) and
+      ``conversion_failed`` when the conversion itself failed.
+      A PDF conversion that failed in the last hour keeps being reported as
+      failed, without converting again, until ``retry=true`` is passed. A job
+      that failed as ``worker_exited`` is restarted at once; ``previous_job_id`` then
+      names the job it replaces (as it does after a retry).
     - ``no_sources``: the reference has nothing to convert (no nXML, no main
       PDF, no supplement PDFs). HTTP 200.
+    - ``not_converted`` (``dry_run=true`` only): something is left to convert,
+      no job is running and no job has failed on it; ``per_file_progress``
+      lists each such source as ``pending``. Without ``dry_run`` this request
+      would start converting it. HTTP 200.
+
+    With ``dry_run=true`` the other statuses mean the same, with these
+    differences: ``failed`` is reported for as long as the failed job is kept
+    (24 hours from the job's start), not only for the hour in which a request
+    would report it instead of converting again, and also when the job's
+    worker exited (a request would restart that at once). ``would_start``
+    says whether a request without ``retry`` would start converting now (in a
+    job, or inline for nXML and Office files).
+    ``wait`` and ``retry`` are ignored. Nothing is converted or started, and
+    no rows, file MODs or ``text_convert_job`` tags are written (a request
+    syncs those when everything is converted).
+
+    Caveats for dry-run polling:
+    - nXML and Office conversions run inline and leave no job, so their
+      failure is not remembered either: they show as ``not_converted``.
+    - A job that finishes while the request is being answered can show as
+      ``not_converted`` for one poll; read again before acting on it.
 
     Behavior:
     - If everything convertible already has a converted row, returns 200
@@ -236,12 +314,19 @@ def get_converted(curie_or_reference_id: str,
       synchronously and 200 with status=``converted`` is returned.
     - If PDF conversion is needed, the default returns 202 with
       status=``running`` and a ``job_id``. Re-call the same URL to poll.
-    - Pass ``wait=true`` to block until PDF conversion finishes (can take
-      minutes; may hit HTTP/gateway timeouts).
+    - Pass ``wait=true`` to wait up to 100 seconds for the PDF conversion; if
+      it has not finished by then, the response is 202 ``running`` as without
+      ``wait``. A conversion runs in the conversion worker either way
+      (SCRUM-6998), so it survives API restarts and releases.
     - Pass ``overwrite_tei_md=true`` to ignore legacy TEI-derived Markdown
       rows (display_name ending in ``_tei``) when checking cache, forcing a
       fresh higher-quality nXML/PDFX conversion. On success, the legacy
       TEI-derived rows are deleted so the new output replaces them.
+
+    Supplements (PDF, Word and Excel) are converted for papers of every group,
+    and supplement PDFs of any size or page count are sent to PDFX
+    (SCRUM-6978). The weekly batch job still converts supplements only for
+    WB/ZFIN/FB papers and only up to 5 MiB / 20 pages.
 
     The response includes ``converted_classes`` — the list of converted
     file_class values currently present in the DB. Clients can act on
@@ -249,7 +334,15 @@ def get_converted(curie_or_reference_id: str,
     as it appears, while a longer-running supplement conversion is still in
     progress). ``per_file_progress`` reports, for each file the most recent
     job attempted, the source file info and the resulting converted file
-    info (or null on failure).
+    info (or null on failure). For Markdown that PDFX converted from a PDF,
+    the converted file info carries ``page_provenance_referencefile_id``: the
+    PDFX page map stored with the same display_name, a JSON file whose byte
+    ranges give the PDF page of each part of the Markdown (SCRUM-6977). The two
+    are paired by name only, and renaming, moving or merging files can separate
+    them, so check that the map's ``merged_markdown_sha256`` and
+    ``merged_markdown_size_bytes`` match the Markdown you downloaded before
+    using its byte ranges. It is null for other Markdown and for Markdown
+    converted before ABC stored page maps.
 
     Idempotent: concurrent calls for the same reference share a job_id.
     """
@@ -261,10 +354,11 @@ def get_converted(curie_or_reference_id: str,
         db=db,
         curie_or_reference_id=curie_or_reference_id,
         wait=wait,
-        background_tasks=background_tasks,
         mod_access=mod_access,
         user_id=user_id,
         overwrite_tei_md=overwrite_tei_md,
+        retry=retry,
+        dry_run=dry_run,
     )
     response.status_code = status_code
     return payload
@@ -343,17 +437,17 @@ async def bulk_upload_archive(
         validation = validate_archive_structure(archive.file)
     except Exception as e:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Archive validation failed: {e}",
         )
     if not validation.get("valid", False):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Invalid archive format: {validation.get('error')}",
         )
     if validation.get("total_files", 0) == 0:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Archive contains no files",
         )
 

@@ -1,7 +1,8 @@
 import logging
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Optional, Dict, Any, Set
+from typing import TYPE_CHECKING, Optional, Dict, Any, Iterator, Set, Tuple
 from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
@@ -18,87 +19,144 @@ if TYPE_CHECKING:
 # so a module-level import of anything from crud/models makes ``api.user``
 # unimportable as an entry point (e.g. from lit_processing scripts).
 
-# Idempotent insert of an automation user row. ``automation_username`` is set to
-# the same value as ``id`` (with ``person_id`` NULL) to satisfy the table CHECK:
-# (person_id IS NULL) <> (automation_username IS NULL). ON CONFLICT makes it a
-# no-op when the user already exists, so it is safe to call on a hot path.
-_SQL_INSERT_AUTOMATION_USER = text("""
-    INSERT INTO users (id, automation_username, person_id)
-    VALUES (:uid, :uid, NULL)
-    ON CONFLICT (id) DO NOTHING
+# An agent's label is the curie of its person, or else its display_name (an
+# automation's name): the string the API shows as created_by / updated_by (the
+# legacy users.id). Exact match, as users.id was; an automation name is unique.
+# A label is an automation's name or a person's curie (automation names never contain ':':
+# the migration checks the existing ones and resolve_agent_id warns about a new one).
+_SQL_AGENT_BY_LABEL = text("""
+    SELECT id FROM (
+        SELECT a.id FROM agent a WHERE a.agent_type = 'automation' AND a.display_name = :label
+        UNION ALL
+        SELECT p.id FROM person p WHERE p.curie = :label
+    ) AS labelled
+    ORDER BY id
+    LIMIT 1
 """)
 
-# String primary key (users.id) of the "current user" for this request.
+# Idempotent insert of an automation agent: the agent row and its automation child row
+# (SCRUM-6995). ON CONFLICT on the automation-name index makes a racing insert of the
+# same label a no-op (no row returned); the caller then re-reads it.
+_SQL_INSERT_AUTOMATION_AGENT = text("""
+    WITH new_agent AS (
+        INSERT INTO agent (agent_type, display_name, date_created, date_updated,
+                           db_date_created, db_date_updated)
+        VALUES ('automation', :label, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC',
+                now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')
+        ON CONFLICT (display_name) WHERE agent_type = 'automation' DO NOTHING
+        RETURNING id
+    ), new_automation AS (
+        INSERT INTO automation (id) SELECT id FROM new_agent
+        RETURNING id
+    )
+    SELECT id FROM new_automation
+""")
+
+# Label of the "current user" for this request, and its agent.id.
 # A ContextVar isolates the value per asyncio task and per FastAPI threadpool
 # worker, so concurrent requests cannot overwrite each other's identity before
 # the SQLAlchemy `before_update` listener stamps `updated_by`.
 _current_user_id: ContextVar[Optional[str]] = ContextVar(
     "_current_user_id", default=None
 )
+_current_agent_id: ContextVar[Optional[int]] = ContextVar(
+    "_current_agent_id", default=None
+)
 
 
-def _ensure_automation_user(db: Session, program_name: str) -> "UserModel":
+# True while an API request is handled (set by set_global_user_from_cognito). A
+# created_by / updated_by an API client submits must then name an existing agent:
+# no agent is created from it (PR #1417 review). Scripts, which never set it, still
+# create an automation agent for a new label they assign.
+_api_request: ContextVar[bool] = ContextVar("_api_request", default=False)
+
+
+def _set_current_user(label: Optional[str], agent_id: Optional[int]) -> None:
+    _current_user_id.set(label)
+    _current_agent_id.set(agent_id)
+
+
+def resolve_agent_id(connection: Connection, label: str, allow_create: bool = False) -> int:
     """
-    Ensure an automation/system user exists:
-      users.id = program_name (string PK)
-      users.automation_username = program_name
-      users.person_id = NULL
-    This satisfies the CHECK: (person_id IS NULL) <> (automation_username IS NULL)
+    Return the id of the agent labelled ``label``, creating an automation agent
+    for a label never seen before, except during an API request (a 422 then,
+    unless ``allow_create``): API clients only name existing agents.
+
+    Uses the in-flight Connection rather than a Session so it can run inside
+    SQLAlchemy ``before_insert`` / ``before_update`` listeners (see
+    ``AuditedModel``): the agent is created in the same transaction that flushes
+    the audited row, so the created_by_id / updated_by_id foreign keys hold
+    without an extra commit.
     """
-    from agr_literature_service.api.crud import user_crud
+    agent_id = connection.execute(_SQL_AGENT_BY_LABEL, {"label": label}).scalar()
+    if agent_id is None and _api_request.get() and not allow_create:
+        raise HTTPException(
+            status_code=422,
+            detail=(f"Unknown agent {label!r}: created_by / updated_by must be a person's AGRKB curie, "
+                    "a person cross reference, an email or the name of an existing automation agent"),
+        )
+    if agent_id is None:
+        if ":" in label:
+            # API input never gets here (map_to_user_id refuses an unknown curie), but a
+            # script assigning created_by directly can: once a person gets this curie,
+            # the label names two agents
+            logger.warning("Creating automation agent %r: the name looks like a curie, "
+                           "so it is ambiguous with a person's label", label)
+        agent_id = connection.execute(_SQL_INSERT_AUTOMATION_AGENT, {"label": label}).scalar()
+    if agent_id is None:  # a concurrent transaction inserted it first
+        agent_id = connection.execute(_SQL_AGENT_BY_LABEL, {"label": label}).scalar()
+    return agent_id
+
+
+def _ensure_automation_user(db: Session, program_name: str, allow_create: bool = False) -> "UserModel":
+    """
+    Return the agent labelled ``program_name``, creating it as an automation
+    agent if needed (committed, so other sessions can reference it at once);
+    during an API request only with ``allow_create`` (see resolve_agent_id).
+    """
     from agr_literature_service.api.models.user_model import UserModel
 
-    # Use .first() instead of .one_or_none() to avoid MultipleResultsFound
-    u = db.query(UserModel).filter_by(id=program_name).first()
-    if u is None:
-        # user_crud.create sets automation_username=<id>, person_id=NULL
-        u = user_crud.create(db, program_name)
-        return u
-
-    # If it exists but both fields are NULL, set automation side to satisfy CHECK.
-    if u.person_id is None and u.automation_username is None:
-        u.automation_username = program_name
-        db.add(u)
+    agent_id = db.execute(_SQL_AGENT_BY_LABEL, {"label": program_name}).scalar()
+    if agent_id is None:
+        agent_id = resolve_agent_id(db.connection(), program_name, allow_create=allow_create)
         db.commit()
-        db.refresh(u)
-    return u
+    return db.get(UserModel, agent_id)
 
 
 def set_global_user_id(db: Session, id: str) -> None:
     """
-    Set the current users.id for this request/context (e.g., script or
-    program name). Treated as an automation user.
+    Set the current user for this request/context by label (e.g., script or
+    program name). An unknown label becomes an automation agent: the code names
+    itself here, not an API client.
     """
-    _current_user_id.set(id)
-    _ensure_automation_user(db, id)
+    _set_current_user(id, _ensure_automation_user(db, id, allow_create=True).user_id)
+
+
+@contextmanager
+def acting_as(agent: Optional[Tuple[int, str]]) -> Iterator[None]:
+    """Within the block, writes are recorded as made by ``agent``, an existing
+    agent's (agent.id, label); the previous current user is restored after it.
+    With no agent the current user is left as it is. For an endpoint that lets
+    a service account name the curator who made the change (SCRUM-6819)."""
+    if agent is None:
+        yield
+        return
+    agent_id, label = agent
+    user_token = _current_user_id.set(label)
+    agent_token = _current_agent_id.set(agent_id)
+    try:
+        yield
+    finally:
+        _current_agent_id.reset(agent_token)
+        _current_user_id.reset(user_token)
 
 
 def add_user_if_not_exists(db: Session, user_id: str) -> None:
     """
-    Back-compat helper. New IDs are treated as automation users.
+    Back-compat helper for scripts. New labels are created as automation agents,
+    except during an API request (a 422 then, see resolve_agent_id).
     """
     _ensure_automation_user(db, user_id)
-
-
-def ensure_user_exists_on_connection(connection: Connection, user_id: Optional[str]) -> None:
-    """
-    Idempotently create an automation ``users`` row for ``user_id`` using a raw
-    Connection rather than a Session.
-
-    This is the Connection-based counterpart to ``add_user_if_not_exists`` and is
-    meant to be called from SQLAlchemy ``before_insert`` / ``before_update`` event
-    listeners (see ``AuditedModel``), where only the in-flight Connection — not a
-    Session — is available. Because it emits ``INSERT ... ON CONFLICT DO NOTHING``
-    on the same Connection (and therefore the same transaction) that is flushing
-    the audited row, the ``created_by`` / ``updated_by`` foreign keys are satisfied
-    without an extra commit.
-
-    This lets an admin-token "created by"/"updated by" name supplied to *any*
-    write endpoint auto-create its ``users`` record instead of failing the FK.
-    """
-    if not user_id:
-        return
-    connection.execute(_SQL_INSERT_AUTOMATION_USER, {"uid": user_id})
 
 
 def set_global_user_from_cognito(db: Session, cognito_user: Optional[Dict[str, Any]]) -> None:
@@ -108,19 +166,21 @@ def set_global_user_from_cognito(db: Session, cognito_user: Optional[Dict[str, A
     For ID tokens (user login): Looks up user by email via email table join.
     For access tokens (service accounts): Uses 'default_user' and creates if needed.
     For None (VPN bypass): Sets current user to None (anonymous access).
+
+    From here on the request may not create an agent from a submitted
+    created_by / updated_by (see _api_request).
     """
+    _api_request.set(True)
     # VPN bypass - no authenticated user (anonymous access)
     if cognito_user is None:
-        _current_user_id.set(None)
+        _set_current_user(None, None)
         return
 
     # Check if this is a service account (access token from client_credentials flow)
     token_type = cognito_user.get("token_type")
     if token_type == "access":
         # Service account - use default_user
-        default_user_id = "default_user"
-        _current_user_id.set(default_user_id)
-        _ensure_automation_user(db, default_user_id)
+        set_global_user_id(db, "default_user")
         return
 
     # ID token - look up user by email
@@ -132,21 +192,15 @@ def set_global_user_from_cognito(db: Session, cognito_user: Optional[Dict[str, A
             detail="Cognito user does not have an associated email address."
         )
 
-    # Query using raw SQL to avoid circular import with PersonEmailModel.
-    # Match case-insensitively because (a) person_email may store the
-    # original mixed-case address and (b) Cognito tokens often carry
-    # mixed case. The ix_person_email_lower_email_address functional
-    # index supports the lower() match.
-    sql = text("""
-        SELECT u.id
-        FROM users u
-        JOIN person_email e ON u.person_id = e.person_id
-        WHERE lower(e.email_address) = lower(:email)
-        ORDER BY u.id
-        LIMIT 1
-    """)
-
-    result = db.execute(sql, {"email": user_email}).fetchone()
+    result = db.execute(_SQL_AGENT_BY_EMAIL, {"email": user_email}).fetchone()
+    if result is not None and result.roles_unset and _has_recognized_role_group(cognito_user):
+        # a person registered ahead of the first login: record its Cognito roles once;
+        # best-effort, the login itself does not depend on it
+        try:
+            _register_cognito_user(db, cognito_user, user_email)
+        except Exception:
+            logger.exception("Recording Cognito roles failed for %s", user_email)
+            db.rollback()
 
     if result is None:
         # Auto-register first-time Cognito users that carry a recognized ABC
@@ -159,7 +213,7 @@ def set_global_user_from_cognito(db: Session, cognito_user: Optional[Dict[str, A
         # beats a 500 on someone's first login.
         if _has_recognized_role_group(cognito_user):
             try:
-                user_id = _register_cognito_user(db, cognito_user, user_email, sql)
+                agent_id, label = _register_cognito_user(db, cognito_user, user_email)
             except Exception:
                 logger.exception("Auto-registration failed for %s", user_email)
                 db.rollback()
@@ -168,7 +222,7 @@ def set_global_user_from_cognito(db: Session, cognito_user: Optional[Dict[str, A
                     detail=f"Could not auto-register an account for {user_email}. "
                            "Contact an administrator to create your user account."
                 )
-            _current_user_id.set(user_id)
+            _set_current_user(label, agent_id)
             return
         raise HTTPException(
             status_code=403,
@@ -176,8 +230,8 @@ def set_global_user_from_cognito(db: Session, cognito_user: Optional[Dict[str, A
                    "Contact an administrator to create your user account."
         )
 
-    # Set the current user ID from the query result
-    _current_user_id.set(result[0])
+    # Set the current user from the query result
+    _set_current_user(result.label, result.id)
 
 
 def _has_recognized_role_group(cognito_user: Dict[str, Any]) -> bool:
@@ -193,30 +247,32 @@ def _has_recognized_role_group(cognito_user: Dict[str, Any]) -> bool:
     )
 
 
-# Person already registered (e.g. by an admin ahead of the user's first login)
-# but with no users row yet: link instead of duplicating.
-_SQL_PERSON_BY_EMAIL = text("""
-    SELECT p.person_id, p.curie
+# The person with this email address: it is the user's agent (person.id = agent.id,
+# SCRUM-6995) and its label is the person curie. roles_unset flags a person an admin
+# registered without Cognito roles, which the first login records. When several
+# persons share the email (a curator and an imported WB/SGD person), the one with
+# a login (mod_roles set) wins.
+# Match case-insensitively because (a) person_email may store the original
+# mixed-case address and (b) Cognito tokens often carry mixed case. The
+# ix_person_email_lower_email_address functional index supports the lower()
+# match.
+_SQL_AGENT_BY_EMAIL = text("""
+    SELECT p.id, p.curie AS label, p.mod_roles IS NULL AS roles_unset
     FROM person p
-    JOIN person_email e ON e.person_id = p.person_id
+    JOIN person_email e ON e.person_id = p.id
     WHERE lower(e.email_address) = lower(:email)
-    ORDER BY p.person_id
+    ORDER BY p.mod_roles IS NULL, p.id
     LIMIT 1
-""")
-
-# Person-backed users row; the CHECK constraint requires exactly one of
-# person_id / automation_username. ON CONFLICT makes racing registrations safe.
-_SQL_INSERT_PERSON_USER = text("""
-    INSERT INTO users (id, person_id, automation_username)
-    VALUES (:id, :pid, NULL)
-    ON CONFLICT (id) DO NOTHING
 """)
 
 
 def _register_cognito_user(db: Session, cognito_user: Dict[str, Any],
-                           user_email: str, user_lookup_sql) -> str:
-    """Register a first-time Cognito login and return their users.id (the
-    person curie — the same shape manually-registered person users have).
+                           user_email: str) -> Tuple[int, str]:
+    """Register a first-time Cognito login and return (agent id, label): the
+    person, which is the agent (SCRUM-6995), and its curie, the same shape
+    manually-registered curators have. A person already registered with this
+    email (e.g. by an admin ahead of the first login) is used as it is, its
+    Cognito roles recorded when the admin left them unset.
 
     Concurrency: the UI fires many API calls in parallel right after login and
     each would otherwise pass the missing-user lookup and create a duplicate
@@ -224,9 +280,9 @@ def _register_cognito_user(db: Session, cognito_user: Dict[str, Any],
     both lookups are re-run under the lock, so every racer after the first
     resolves the freshly created rows instead of duplicating.
 
-    Atomicity: person, email and users rows commit together — a failure cannot
-    leave a person without a users row, which would re-create duplicates on
-    every later login.
+    Atomicity: person (with its agent row) and email commit together — a
+    failure cannot leave a person without an email, which would re-create
+    duplicates on every later login.
 
     Models are imported lazily: this module sits at the centre of an import
     cycle (see the NOTE at the top of the file)."""
@@ -241,21 +297,16 @@ def _register_cognito_user(db: Session, cognito_user: Dict[str, Any],
     # lock is transaction-scoped and would otherwise be held for the rest of
     # the request, serializing the racers end-to-end instead of just past the
     # insert.
-    row = db.execute(user_lookup_sql, {"email": user_email}).fetchone()
-    if row:
-        db.commit()
-        return row[0]
-
     groups = list(cognito_user.get("cognito:groups") or [])
-    person_row = db.execute(_SQL_PERSON_BY_EMAIL, {"email": user_email}).fetchone()
-    if person_row:
-        person_id, curie = person_row[0], person_row[1]
+    row = db.execute(_SQL_AGENT_BY_EMAIL, {"email": user_email}).fetchone()
+    if row:
+        person_id, curie = row.id, row.label
         # Record the Cognito role status on a pre-registered person only when
         # the admin left it unset — never clobber curated roles.
-        if groups:
+        if groups and row.roles_unset:
             db.execute(text(
                 "UPDATE person SET mod_roles = :groups "
-                "WHERE person_id = :pid AND mod_roles IS NULL"
+                "WHERE id = :pid AND mod_roles IS NULL"
             ), {"groups": groups, "pid": person_id})
     else:
         display_name = (cognito_user.get("name")
@@ -273,53 +324,50 @@ def _register_cognito_user(db: Session, cognito_user: Dict[str, Any],
         db.flush()
         person_id, curie = person.person_id, person.curie
 
-    db.execute(_SQL_INSERT_PERSON_USER, {"id": curie, "pid": person_id})
     db.commit()
-    return curie
+    return person_id, curie
 
 
 def get_global_user_id() -> Optional[str]:
-    """Return the current users.id (string PK), or None."""
+    """Return the current user's label, or None."""
     return _current_user_id.get()
+
+
+def get_current_agent_id() -> Optional[int]:
+    """Return the current user's agent.id, or None."""
+    return _current_agent_id.get()
 
 
 def get_current_user_pk(db: Session) -> Optional[int]:
     """
-    Return the integer users.user_id for the current user (creating the automation
-    user if necessary). Use this when inserting into the `transaction` table.
+    Return the agent.id of the current user (creating the automation agent if
+    necessary). Continuum's UserPlugin stores it in transaction.user_id.
     """
-    uid = _current_user_id.get()
-    if uid is None:
+    agent_id = _current_agent_id.get()
+    if agent_id is not None:
+        return agent_id
+    label = _current_user_id.get()
+    if label is None:
         return None
-    u = _ensure_automation_user(db, uid)
-    return getattr(u, "user_id", None)
+    return _ensure_automation_user(db, label, allow_create=True).user_id
 
 
 def link_user_to_person(db: Session, user_id_str: str, person_id: int) -> None:
     """
-    Switch a user from 'automation mode' to 'person-backed' mode:
-      person_id = <id>, automation_username = NULL
-    This keeps the CHECK constraint valid.
+    Fold the automation agent labelled ``user_id_str`` into the person: everything
+    it recorded (audit columns, transactions) is attributed to the person, whose
+    curie becomes the label, and the automation agent is deleted (SCRUM-6995: a
+    person is its own agent). Nothing to do when no such automation agent exists.
+    Committed.
     """
-    from agr_literature_service.api.models.user_model import UserModel
+    from agr_literature_service.api.crud.agent_crud import merge_agent_into
 
-    # Again, use .first() to be resilient to accidental duplicates.
-    u = db.query(UserModel).filter_by(id=user_id_str).first()
-    if u is None:
-        u = _ensure_automation_user(db, user_id_str)
-
-    changed = False
-    if u.person_id != person_id:
-        u.person_id = person_id
-        changed = True
-    if u.automation_username is not None:
-        u.automation_username = None
-        changed = True
-
-    if changed:
-        db.add(u)
-        db.commit()
-        db.refresh(u)
+    agent_id = db.execute(text("SELECT id FROM agent WHERE agent_type = 'automation' AND display_name = :label"),
+                          {"label": user_id_str}).scalar()
+    if agent_id is None:
+        return
+    merge_agent_into(db, agent_id, person_id)
+    db.commit()
 
 
 # Emails already confirmed registered this process — makes the per-request
@@ -358,21 +406,16 @@ def ensure_cognito_user_registered(cognito_user: Dict[str, Any]) -> None:
         return
     if not _has_recognized_role_group(cognito_user):
         return
-    sql = text("""
-        SELECT u.id
-        FROM users u
-        JOIN person_email e ON u.person_id = e.person_id
-        WHERE lower(e.email_address) = lower(:email)
-        ORDER BY u.id
-        LIMIT 1
-    """)
     db = None
     try:
         from agr_literature_service.api.database.main import SessionLocal
         db = SessionLocal()
-        row = db.execute(sql, {"email": email}).fetchone()
-        if row is None:
-            _register_cognito_user(db, cognito_user, email, sql)
+        row = db.execute(_SQL_AGENT_BY_EMAIL, {"email": email}).fetchone()
+        # A person already registered (by an admin, or an imported WB/SGD person
+        # with this email) still needs the Cognito roles recorded: every person
+        # is an agent now (SCRUM-6995), so the lookup finds it.
+        if row is None or row.roles_unset:
+            _register_cognito_user(db, cognito_user, email)
             logger.info("Auto-registered Cognito user %s", email)
         _registered_emails.add(key)
         _registration_failed_at.pop(key, None)

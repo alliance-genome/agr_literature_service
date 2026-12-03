@@ -74,7 +74,7 @@ def create(db: Session, curation_status: CurationStatusSchemaPost) -> CurationSt
         raise
     except Exception as err:
         db.rollback()
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"Error creating curation_status: {err}")
     return db_obj
 
@@ -352,18 +352,20 @@ def get_aggregated_curation_status_and_tet_info(db: Session, reference_curie, mo
 
     reference_id = get_reference_id_from_curie_or_id(db=db, curie_or_reference_id=reference_curie)
     if reference_id is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"The reference curie {reference_curie} is not in the database.")
-    mod_id = db.query(ModModel).filter_by(abbreviation=mod_abbreviation).one().mod_id
+    mod_id = db.query(ModModel.mod_id).filter_by(abbreviation=mod_abbreviation).scalar()
     if mod_id is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"The mod abbreviation {mod_abbreviation} is not in the database.")
 
     # create empty return objects with topics from atp subsets as keys
     agg_cur_stat_tet_objs: Dict[str, Dict[str, str]] = {topic["curie"]: {} for topic in
                                                         search_topic_list(topic=None, mod_abbr=mod_abbreviation)}
 
-    # add tet info to the objects
+    # add tet info to the objects. A tag belongs to the MOD that is its source's
+    # secondary_data_provider; data_provider records where the data came from and
+    # can be a third party (e.g. GEO), so it must not be used to scope by MOD.
     query = (
         db.query(TopicEntityTagModel, TagSourceModel)
         .join(
@@ -372,7 +374,7 @@ def get_aggregated_curation_status_and_tet_info(db: Session, reference_curie, mo
         )
         .filter(
             TopicEntityTagModel.reference_id == reference_id,
-            TagSourceModel.data_provider == mod_abbreviation
+            TagSourceModel.secondary_data_provider_id == mod_id
         )
     )
     rows = query.all()
@@ -382,13 +384,13 @@ def get_aggregated_curation_status_and_tet_info(db: Session, reference_curie, mo
         topic_tet_list_dict[tet.topic].append((tet, tet_source))
 
     query = (
-        f"SELECT cs.curation_status_id, cs.topic, cs.curation_status, cs.curation_tag, cs.note, "
-        f"cs.updated_by, cs.date_updated, "
-        f"get_most_current_email(u.person_id) AS updated_by_email, "
-        f"p.display_name AS updated_by_name "
+        f"SELECT cs.id AS curation_status_id, cs.topic, cs.curation_status, cs.curation_tag, cs.note, "
+        f"COALESCE(p.curie, u.display_name) AS updated_by, cs.date_updated, "
+        f"get_most_current_email(p.id) AS updated_by_email, "
+        f"CASE WHEN p.id IS NOT NULL THEN u.display_name END AS updated_by_name "
         f"FROM curation_status cs "
-        f"JOIN users u ON cs.updated_by = u.id "
-        f"LEFT JOIN person p ON u.person_id = p.person_id "
+        f"JOIN agent u ON cs.updated_by_id = u.id "
+        f"LEFT JOIN person p ON p.id = u.id "
         f"WHERE cs.mod_id = {mod_id} AND cs.reference_id = {reference_id}"
     )
 

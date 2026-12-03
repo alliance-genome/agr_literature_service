@@ -4,7 +4,8 @@ Background task for on-demand file conversion.
 Dispatches to the existing batch conversion primitives in
 ``agr_literature_service.lit_processing.pdf2md.pdf2md_utils`` rather than
 re-implementing any conversion logic here. Per-source dedup (SCRUM-6041):
-the assessment's ``pending_main`` / ``pending_supplements`` lists drive
+the assessment's ``pending_main`` / ``pending_supplements`` /
+``pending_office_supplements`` lists drive
 conversion, so already-converted source files are never re-processed —
 even when a later workflow tag (added by a different MOD or after new
 files were uploaded) re-triggers the job for the same reference.
@@ -16,6 +17,19 @@ from agr_literature_service.api.database.main import SessionLocal
 from agr_literature_service.api.utils.conversion_job_manager import conversion_manager
 
 logger = logging.getLogger(__name__)
+
+
+class JobNoLongerOwned(Exception):
+    """The run's job was failed by its deadline, re-queued or taken over by another
+    worker (SCRUM-6998 review): the run stops instead of converting the paper
+    alongside the job's next run."""
+
+
+def _stop_if_job_lost(job_id: str) -> None:
+    """Raise JobNoLongerOwned when the current run no longer owns ``job_id``; checked
+    before each file, so at most the file in progress overlaps a next run."""
+    if not conversion_manager.run_still_owns(job_id):
+        raise JobNoLongerOwned(f"conversion job {job_id} is no longer this run's")
 
 
 def _all_extraction_methods() -> List[str]:
@@ -108,21 +122,80 @@ def _convert_pending_nxml(
     return success, error
 
 
+def _convert_pending_office(
+    db: Any, job_id: str, reference_id: int, reference_curie: str,
+    office_file: Any, mod_abbreviation: Optional[str],
+) -> Tuple[bool, Optional[str]]:
+    """Run the in-process Office (xlsx / docx) → MD conversion for a single
+    pending supplement (SCRUM-6589) and record its progress."""
+    from agr_literature_service.api.crud.file_conversion_crud import (
+        find_converted_referencefile_id,
+    )
+    from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
+        office_converted_display_name,
+        process_office_to_markdown,
+    )
+    success, error = process_office_to_markdown(
+        db=db,
+        office_ref_file=office_file,
+        reference_curie=reference_curie,
+        mod_abbreviation=mod_abbreviation,
+    )
+    converted_display_name = (
+        office_converted_display_name(office_file) if success else None
+    )
+    converted_rf_id: Optional[int] = None
+    if success and converted_display_name is not None:
+        converted_rf_id = find_converted_referencefile_id(
+            db, reference_id, converted_display_name, "converted_merged_supplement",
+        )
+    conversion_manager.record_file_progress(
+        job_id=job_id,
+        source_display_name=office_file.display_name,
+        source_file_class=office_file.file_class,
+        source_referencefile_id=int(office_file.referencefile_id),
+        converted_display_name=converted_display_name,
+        converted_file_class=(
+            "converted_merged_supplement" if success else None
+        ),
+        converted_referencefile_id=converted_rf_id,
+        success=success,
+        error=error,
+    )
+    return success, error
+
+
 def _convert_pending_pdf(
     db: Any, job_id: str, reference_id: int, reference_curie: str,
-    pdf_file: Any, output_file_class: str, token: str,
+    pdf_file: Any, output_file_class: str,
 ) -> Tuple[bool, Optional[str]]:
-    """Run PDFX→MD conversion for a single pending main or supplement PDF."""
+    """Run PDFX→MD conversion for a single pending main or supplement PDF.
+
+    The on-demand request converts supplement PDFs of any size (SCRUM-6978);
+    the 5 MiB / 20 page limits apply only to the batch job.
+
+    SCRUM-6998: the PDFX process_id is recorded on the job as soon as the PDF
+    is submitted, and a resumed run passes it back, so the PDF is not
+    submitted to PDFX a second time.
+    """
     from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
         _process_single_pdf_file,
     )
+    display_name, file_class = pdf_file.display_name, pdf_file.file_class
+
+    def record_submission(process_id: str) -> None:
+        # stored before polling, so a run that resumes this job re-attaches to it
+        conversion_manager.set_pdfx_process_id(job_id, display_name, file_class, process_id)
+
     try:
         success, methods_uploaded, error = _process_single_pdf_file(
             db=db,
             pdf_file=pdf_file,
             reference_curie=reference_curie,
-            token=token,
             methods_to_extract=_all_extraction_methods(),
+            enforce_supplement_limits=False,
+            pdfx_process_id=conversion_manager.get_pdfx_process_id(job_id, display_name, file_class),
+            on_submitted=record_submission,
         )
     except Exception as exc:
         success, methods_uploaded, error = False, [], str(exc)
@@ -136,24 +209,28 @@ def _convert_pending_pdf(
 
 def _convert_pending_main(
     db: Any, job_id: str, reference_id: int, reference_curie: str,
-    assessment: Dict[str, Any], get_token,
+    assessment: Dict[str, Any],
 ) -> Tuple[bool, List[str]]:
     """Convert each entry in assessment['pending_main']. Returns
     (any_failure, failure_messages)."""
+    from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
+        source_mod_abbreviation,
+    )
     any_failure = False
     failure_messages: List[str] = []
     for entry in assessment.get("pending_main") or []:
+        _stop_if_job_lost(job_id)
         ref_file = entry["ref_file"]
         if entry["kind"] == "nxml":
             success, error = _convert_pending_nxml(
                 db, job_id, reference_id, reference_curie,
-                ref_file, assessment["mod_abbreviation"],
+                ref_file, source_mod_abbreviation(ref_file),
             )
             tag = "nXML main"
         else:
             success, error = _convert_pending_pdf(
                 db, job_id, reference_id, reference_curie,
-                ref_file, "converted_merged_main", get_token(),
+                ref_file, "converted_merged_main",
             )
             tag = f"PDF main '{ref_file.display_name}'"
         if not success:
@@ -165,22 +242,49 @@ def _convert_pending_main(
 
 def _convert_pending_supplements(
     db: Any, job_id: str, reference_id: int, reference_curie: str,
-    assessment: Dict[str, Any], get_token,
+    assessment: Dict[str, Any],
 ) -> Tuple[bool, List[str]]:
     """Convert each entry in assessment['pending_supplements']. Returns
     (any_failure, failure_messages)."""
     any_failure = False
     failure_messages: List[str] = []
     for ref_file in assessment.get("pending_supplements") or []:
+        _stop_if_job_lost(job_id)
         success, error = _convert_pending_pdf(
             db, job_id, reference_id, reference_curie,
-            ref_file, "converted_merged_supplement", get_token(),
+            ref_file, "converted_merged_supplement",
         )
         if not success:
             any_failure = True
             if error:
                 failure_messages.append(
                     f"PDF supplement '{ref_file.display_name}': {error}"
+                )
+    return any_failure, failure_messages
+
+
+def _convert_pending_office_supplements(
+    db: Any, job_id: str, reference_id: int, reference_curie: str,
+    assessment: Dict[str, Any],
+) -> Tuple[bool, List[str]]:
+    """Convert each entry in assessment['pending_office_supplements'].
+    Returns (any_failure, failure_messages)."""
+    from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
+        source_mod_abbreviation,
+    )
+    any_failure = False
+    failure_messages: List[str] = []
+    for ref_file in assessment.get("pending_office_supplements") or []:
+        _stop_if_job_lost(job_id)
+        success, error = _convert_pending_office(
+            db, job_id, reference_id, reference_curie,
+            ref_file, source_mod_abbreviation(ref_file),
+        )
+        if not success:
+            any_failure = True
+            if error:
+                failure_messages.append(
+                    f"Office supplement '{ref_file.display_name}': {error}"
                 )
     return any_failure, failure_messages
 
@@ -220,26 +324,20 @@ def run_conversion_job(job_id: str, reference_id: int, reference_curie: str,
         reference = get_reference(db, str(reference_id), load_referencefiles=True)
         assessment = _assess_reference(db, reference, overwrite_tei_md=overwrite_tei_md)
 
-        # Lazily fetch the PDFX token: we only need it when there's at
-        # least one pending PDF source (main or supplement). nXML-only
-        # conversions skip this.
-        cached_token: Dict[str, str] = {}
-
-        def get_token() -> str:
-            if "token" not in cached_token:
-                from agr_cognito_py import get_admin_token
-                cached_token["token"] = get_admin_token()
-            return cached_token["token"]
-
         main_failure, main_errors = _convert_pending_main(
-            db, job_id, reference_id, reference_curie, assessment, get_token,
+            db, job_id, reference_id, reference_curie, assessment,
         )
         supp_failure, supp_errors = _convert_pending_supplements(
-            db, job_id, reference_id, reference_curie, assessment, get_token,
+            db, job_id, reference_id, reference_curie, assessment,
+        )
+        office_failure, office_errors = _convert_pending_office_supplements(
+            db, job_id, reference_id, reference_curie, assessment,
         )
 
-        any_failure = main_failure or supp_failure
-        failure_messages = main_errors + supp_errors
+        # the deadline (or a takeover) may have ended the job while the last file ran
+        _stop_if_job_lost(job_id)
+        any_failure = main_failure or supp_failure or office_failure
+        failure_messages = main_errors + supp_errors + office_errors
 
         overall_success = not any_failure
         if overwrite_tei_md and overall_success:
@@ -290,6 +388,9 @@ def run_conversion_job(job_id: str, reference_id: int, reference_curie: str,
             error="; ".join(failure_messages) if failure_messages else "",
         )
 
+    except JobNoLongerOwned as exc:
+        # the job's state belongs to whoever ended or took it: nothing to record
+        logger.warning(f"Conversion job {job_id} (reference_id={reference_id}): stopping, {exc}")
     except Exception as exc:
         logger.exception(f"Conversion job {job_id} failed with unexpected error")
         conversion_manager.complete_job(job_id=job_id, success=False, error=str(exc))

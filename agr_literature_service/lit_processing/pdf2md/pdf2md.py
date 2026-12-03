@@ -12,26 +12,26 @@ stores each output as a separate file; nXML conversion produces a single
 merged-style markdown output.
 """
 import logging
+import os
 import time
-from io import BytesIO
 from typing import Dict, List, Optional, Tuple
 
-from fastapi import UploadFile
 from sqlalchemy import create_engine, desc, select
 from sqlalchemy.orm import sessionmaker, Session
 
 from agr_literature_service.api.crud.referencefile_crud import (
-    get_main_pdf_referencefile_id, download_file, file_upload
+    get_main_pdf_referencefile_id, download_file
 )
 from agr_literature_service.api.crud.workflow_tag_crud import get_jobs, job_change_atp_code
 from agr_literature_service.api.database.config import SQLALCHEMY_DATABASE_URL
 from agr_literature_service.api.models import (
     ModModel, ReferencefileModel, ReferenceModel, CrossReferenceModel
 )
-from agr_cognito_py import ModAccess, get_admin_token
+from agr_cognito_py import ModAccess
 from agr_literature_service.lit_processing.utils.report_utils import send_report
 
 from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
+    recover_session,
     EXTRACTION_METHODS,
     submit_pdf_to_pdfx,
     poll_pdfx_status,
@@ -40,7 +40,14 @@ from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
     is_main_source_converted,
     process_extracted_images,
     process_nxml_to_markdown,
+    process_supplemental_office_files,
     process_supplemental_pdfs,
+    pdfx_upload_order,
+    store_pdfx_page_provenance,
+    page_provenance_counts,
+    source_mod_abbreviation,
+    sync_converted_file_mods_to_sources,
+    upload_pdfx_markdown,
 )
 
 
@@ -206,10 +213,16 @@ def get_unprocessed_pdfs_since_year(
     return results
 
 
+def _page_provenance_summary() -> str:
+    """PDFX page maps of this run (SCRUM-6977), from page_provenance_counts."""
+    return (f"PDFX page maps: stored {page_provenance_counts['stored']}, "
+            f"already stored {page_provenance_counts['already_stored']}, "
+            f"missed {page_provenance_counts['missed']}")
+
+
 def _process_reference_list(  # pragma: no cover
     db: Session,
     reference_list: List[Dict],
-    token: str,
     start_time: float,
     summary_suffix: str = "",
     report_subject: str = "pdf2md conversion errors",
@@ -227,7 +240,6 @@ def _process_reference_list(  # pragma: no cover
     Args:
         db: Database session.
         reference_list: List of reference info dicts to process.
-        token: Initial PDFX bearer token.
         start_time: Start time for timing statistics.
         summary_suffix: Suffix for log summary title (e.g., " (Since 2025)").
         report_subject: Subject line for error report email.
@@ -242,6 +254,7 @@ def _process_reference_list(  # pragma: no cover
     failure_count = 0
     objects_with_errors: List[Dict] = []
     ref_times: List[float] = []
+    page_provenance_counts.clear()
 
     for idx, ref_file_info in enumerate(reference_list, 1):
         ref_start_time = time.time()
@@ -249,23 +262,8 @@ def _process_reference_list(  # pragma: no cover
 
         logger.info(f"Processing {idx}/{total_count}: {reference_curie}")
 
-        # Refresh token if needed
-        try:
-            token = get_admin_token()
-        except Exception as e:
-            logger.error(f"Failed to refresh token: {e}")
-            failure_count += 1
-            objects_with_errors.append({
-                "reference_curie": reference_curie,
-                "display_name": ref_file_info["display_name"],
-                "file_extension": ref_file_info["file_extension"],
-                "mod_abbreviation": ref_file_info.get("mod_abbreviation", "N/A"),
-                "error": f"Failed to refresh token: {e}"
-            })
-            continue
-
         success, error_msg = process_single_reference(
-            db, ref_file_info, token,
+            db, ref_file_info,
             prefer_nxml=prefer_nxml,
             process_supplements=process_supplements
         )
@@ -300,6 +298,7 @@ def _process_reference_list(  # pragma: no cover
     logger.info(f"Total references processed: {total_count}")
     logger.info(f"Successful: {success_count}")
     logger.info(f"Failed: {failure_count}")
+    logger.info(_page_provenance_summary())
     logger.info("-" * 60)
     logger.info("Timing Statistics:")
     logger.info(f"  Total time: {total_elapsed:.2f}s ({total_elapsed / 60:.2f} minutes)")
@@ -311,7 +310,8 @@ def _process_reference_list(  # pragma: no cover
     # Send error report if there were failures
     if objects_with_errors:
         error_message = f"Reference to Markdown Conversion Errors{summary_suffix}\n\n"
-        error_message += f"Total: {total_count}, Success: {success_count}, Failed: {failure_count}\n\n"
+        error_message += f"Total: {total_count}, Success: {success_count}, Failed: {failure_count}\n"
+        error_message += f"{_page_provenance_summary()}\n\n"
         error_message += f"Total time: {total_elapsed:.2f}s, Avg per reference: {avg_time:.2f}s\n\n"
         error_message += "Failed conversions:\n"
         for error_obj in objects_with_errors:
@@ -369,13 +369,6 @@ def process_references_since_year(  # pragma: no cover
         if not process_supplements:
             logger.info("Skipping supplemental PDFs")
 
-        # Get token
-        try:
-            token = get_admin_token()
-        except Exception as e:
-            logger.error(f"Failed to obtain PDFX token: {e}")
-            return None
-
         # Get unprocessed references
         reference_list = get_unprocessed_pdfs_since_year(
             db, since_year=since_year, skip_xml=skip_xml, limit=limit
@@ -389,7 +382,6 @@ def process_references_since_year(  # pragma: no cover
         return _process_reference_list(
             db=db,
             reference_list=reference_list,
-            token=token,
             start_time=start_time,
             summary_suffix=f" (Since {since_year})",
             report_subject=f"pdf2md conversion errors (since {since_year})",
@@ -406,7 +398,6 @@ def _convert_main_pdf_via_pdfx(  # pragma: no cover
     reference_curie: str,
     display_name: str,
     mod_abbreviation: Optional[str],
-    token: str,
     methods_to_extract: List[str]
 ) -> Tuple[bool, Optional[str]]:
     """
@@ -434,7 +425,6 @@ def _convert_main_pdf_via_pdfx(  # pragma: no cover
 
         process_id = submit_pdf_to_pdfx(
             file_content=file_content,
-            token=token,
             methods=",".join(request_methods),
             merge=include_merge,
             reference_curie=reference_curie,
@@ -442,46 +432,35 @@ def _convert_main_pdf_via_pdfx(  # pragma: no cover
             extract_images=True,
         )
 
-        poll_pdfx_status(process_id, token)
+        poll_pdfx_status(process_id)
 
         successful_methods = []
-        for method in methods_to_extract:
+        merged_file: Optional[ReferencefileModel] = None
+        merged_markdown: Optional[bytes] = None
+        for method in pdfx_upload_order(methods_to_extract):
             try:
-                markdown_content = download_pdfx_result(process_id, method, token)
+                markdown_content = download_pdfx_result(process_id, method)
 
                 if not markdown_content or len(markdown_content) < 10:
                     logger.warning(f"Empty or minimal content for {method} on {reference_curie}")
                     continue
 
-                file_class = EXTRACTION_METHODS[method]
-                output_display_name = f"{display_name}_{method}"
-
-                metadata = {
-                    "reference_curie": reference_curie,
-                    "display_name": output_display_name,
-                    "file_class": file_class,
-                    "file_publication_status": "final",
-                    "file_extension": "md",
-                    "pdf_type": None,
-                    "is_annotation": None,
-                    "mod_abbreviation": mod_abbreviation
-                }
-
-                file_upload(
-                    db=db,
-                    metadata=metadata,
-                    file=UploadFile(
-                        file=BytesIO(markdown_content),
-                        filename=f"{output_display_name}.md"
-                    ),
-                    upload_if_already_converted=True
-                )
+                stored = upload_pdfx_markdown(db, reference_curie, display_name, method,
+                                              EXTRACTION_METHODS[method], markdown_content, mod_abbreviation)
+                if method == "merged":
+                    merged_file, merged_markdown = stored, markdown_content
 
                 successful_methods.append(method)
                 logger.info(f"Uploaded {method} markdown for {reference_curie}")
 
             except Exception as e:
+                recover_session(db, e)
                 logger.error(f"Failed to download/upload {method} for {reference_curie}: {e}")
+
+        store_pdfx_page_provenance(db, process_id, reference_curie=reference_curie,
+                                   merged_file=merged_file, merged_markdown=merged_markdown,
+                                   pdf_content=file_content, source_file_class="main",
+                                   mod_abbreviation=mod_abbreviation)
 
         # Always attempt image extraction after the Markdown outputs. Failures
         # here are reported but do not flip the per-file success — the
@@ -490,36 +469,94 @@ def _convert_main_pdf_via_pdfx(  # pragma: no cover
             process_extracted_images(
                 db=db,
                 process_id=process_id,
-                token=token,
                 source_display_name=display_name,
                 source_file_class="main",
                 reference_curie=reference_curie,
                 mod_abbreviation=mod_abbreviation,
             )
         except Exception as e:
+            recover_session(db, e)
             logger.error(
                 f"Unexpected error during image extraction for {reference_curie} "
                 f"(main '{display_name}'): {e}"
             )
 
-        if successful_methods:
-            logger.info(
-                f"Successfully processed main PDF for {reference_curie} "
-                f"with methods: {successful_methods}"
-            )
-            return True, None
-        return False, "No methods successfully extracted"
+        if not successful_methods:
+            return False, "No methods successfully extracted"
+        if "merged" in methods_to_extract and "merged" not in successful_methods:
+            # Everything downstream reads the merged file, so without it the paper
+            # is not converted, whatever the parsers produced (SCRUM-6824)
+            return False, "Merged markdown was not stored"
+        logger.info(
+            f"Successfully processed main PDF for {reference_curie} "
+            f"with methods: {successful_methods}"
+        )
+        return True, None
 
     except Exception as e:
+        recover_session(db, e)
         error_msg = str(e)
         logger.error(f"Failed to process main PDF for {reference_curie}: {error_msg}")
         return False, error_msg
 
 
+def _process_supplements_for_reference(  # pragma: no cover
+    db: Session,
+    reference_id: int,
+    reference_curie: str,
+    methods_to_extract: Optional[List[str]],
+    mod_abbreviation: Optional[str],
+) -> None:
+    """Convert a reference's pending supplements: PDFs via PDFX, then Office
+    files (xlsx / docx) in-process (SCRUM-6589). Each group is isolated so a
+    failure in one never blocks the other or the caller's main-conversion
+    result; errors are logged per file."""
+    try:
+        sup_succeeded, sup_failed, sup_errors = process_supplemental_pdfs(
+            db=db,
+            reference_id=reference_id,
+            reference_curie=reference_curie,
+            methods_to_extract=methods_to_extract,
+            mod_abbreviation=mod_abbreviation,
+        )
+        if sup_succeeded or sup_failed:
+            logger.info(
+                f"Supplemental PDFs for {reference_curie}: "
+                f"{sup_succeeded} succeeded, {sup_failed} failed"
+            )
+        for err in sup_errors:
+            logger.error(f"Supplemental PDF error for {reference_curie}: {err}")
+    except Exception as e:
+        recover_session(db, e)
+        logger.error(
+            f"Unexpected error while processing supplemental PDFs for "
+            f"{reference_curie}: {e}"
+        )
+    try:
+        off_succeeded, off_failed, off_errors = process_supplemental_office_files(
+            db=db,
+            reference_id=reference_id,
+            reference_curie=reference_curie,
+            mod_abbreviation=mod_abbreviation,
+        )
+        if off_succeeded or off_failed:
+            logger.info(
+                f"Office supplements for {reference_curie}: "
+                f"{off_succeeded} succeeded, {off_failed} failed"
+            )
+        for err in off_errors:
+            logger.error(f"Office supplement error for {reference_curie}: {err}")
+    except Exception as e:
+        recover_session(db, e)
+        logger.error(
+            f"Unexpected error while processing Office supplements for "
+            f"{reference_curie}: {e}"
+        )
+
+
 def process_single_reference(  # pragma: no cover
     db: Session,
     ref_file_info: Dict,
-    token: str,
     methods_to_extract: Optional[List[str]] = None,
     prefer_nxml: bool = True,
     process_supplements: bool = True
@@ -545,7 +582,6 @@ def process_single_reference(  # pragma: no cover
             reference_id, reference_curie, display_name, and (for PDF fallback)
             referencefile_id of the main PDF plus file_extension. May include
             mod_abbreviation.
-        token: PDFX bearer token.
         methods_to_extract: List of methods to extract (default: all 4).
         prefer_nxml: When True (default), prefer nXML conversion over PDFX for
             the main file when an nXML file is available. When False, always
@@ -594,7 +630,7 @@ def process_single_reference(  # pragma: no cover
             db=db,
             nxml_ref_file=nxml_ref_file,
             reference_curie=reference_curie,
-            mod_abbreviation=mod_abbreviation
+            mod_abbreviation=source_mod_abbreviation(nxml_ref_file)
         )
         if not main_success:
             logger.warning(
@@ -617,7 +653,6 @@ def process_single_reference(  # pragma: no cover
             reference_curie=reference_curie,
             display_name=display_name,
             mod_abbreviation=mod_abbreviation,
-            token=token,
             methods_to_extract=methods_to_extract
         )
         main_success = pdfx_success
@@ -627,32 +662,18 @@ def process_single_reference(  # pragma: no cover
             else:
                 main_error = pdfx_error
 
-    # 3. Optionally convert supplemental PDFs regardless of main path used.
+    # 3. Optionally convert supplemental files regardless of main path used.
     # When called from the workflow batch (mod_abbreviation is set), only
     # supplements associated with that MOD are processed; bulk modes
     # (newest/since-year, mod_abbreviation=None) process every supplement.
     if process_supplements:
-        try:
-            sup_succeeded, sup_failed, sup_errors = process_supplemental_pdfs(
-                db=db,
-                reference_id=reference_id,
-                reference_curie=reference_curie,
-                token=token,
-                methods_to_extract=methods_to_extract,
-                mod_abbreviation=mod_abbreviation,
-            )
-            if sup_succeeded or sup_failed:
-                logger.info(
-                    f"Supplemental PDFs for {reference_curie}: "
-                    f"{sup_succeeded} succeeded, {sup_failed} failed"
-                )
-            for err in sup_errors:
-                logger.error(f"Supplemental PDF error for {reference_curie}: {err}")
-        except Exception as e:
-            logger.error(
-                f"Unexpected error while processing supplemental PDFs for "
-                f"{reference_curie}: {e}"
-            )
+        _process_supplements_for_reference(
+            db, reference_id, reference_curie, methods_to_extract, mod_abbreviation,
+        )
+
+    # Give every converted row the MODs of its source, before the embeddings
+    # copy the rows' access (SCRUM-6764)
+    _sync_converted_mods(db, reference_id, reference_curie)
 
     if main_success:
         # Generate classifier embeddings for every merged Markdown of this
@@ -660,6 +681,24 @@ def process_single_reference(  # pragma: no cover
         _maybe_generate_embeddings(db, reference_id, reference_curie)
         return True, None
     return False, main_error or "Main reference conversion failed"
+
+
+def _sync_converted_mods(  # pragma: no cover
+    db: Session, reference_id: int, reference_curie: str
+) -> None:
+    """Make the reference's converted Markdown carry exactly its sources'
+    MODs. A batch run uploads with one MOD, so a PDF several MODs supplied
+    would otherwise give its Markdown to only one of them. Isolated: a
+    failure is logged and never flips the conversion result."""
+    try:
+        reference = db.query(ReferenceModel).filter(
+            ReferenceModel.reference_id == reference_id).one_or_none()
+        if reference is not None:
+            db.expire(reference)
+            sync_converted_file_mods_to_sources(db, reference)
+    except Exception as e:
+        recover_session(db, e)
+        logger.error(f"Converted Markdown MOD sync failed for {reference_curie}: {e}")
 
 
 def _maybe_generate_embeddings(  # pragma: no cover
@@ -710,13 +749,6 @@ def process_newest_references(  # pragma: no cover
         if not process_supplements:
             logger.info("Skipping supplemental PDFs")
 
-        # Get token
-        try:
-            token = get_admin_token()
-        except Exception as e:
-            logger.error(f"Failed to obtain PDFX token: {e}")
-            return None
-
         # Enumerate via newest main PDFs
         reference_list = get_newest_main_pdfs(db, limit=limit, skip_xml=skip_xml)
         logger.info(f"Found {len(reference_list)} references to process")
@@ -728,7 +760,6 @@ def process_newest_references(  # pragma: no cover
         return _process_reference_list(
             db=db,
             reference_list=reference_list,
-            token=token,
             start_time=start_time,
             summary_suffix="",
             report_subject="pdf2md conversion errors",
@@ -814,6 +845,35 @@ def _build_workflow_error_record(  # pragma: no cover
     }
 
 
+def _record_unexpected_job_failure(db: Session, job: Dict, mod_abbreviation: Optional[str],
+                                   error: Exception) -> Dict:
+    """Recover the shared session after an unexpected error on one job, mark the job
+    failed, and return its entry for the error report. Never raises: one job's
+    failure must not end the run (the 2026-10-01 stage crash).
+
+    Rolls back whatever the error type, unlike recover_session. Everything worth
+    keeping (uploads, earlier status changes) has already been committed, so what is
+    left is this job's half-applied state: e.g. job_change_atp_code sets the new tag
+    in memory and then a transition action raises HTTPException. Left in place, the
+    on_failed call below would autoflush and commit that success state."""
+    try:
+        db.rollback()
+    except Exception as rollback_error:  # pragma: no cover - connection is gone
+        logger.error(f"Rollback after an unexpected job error failed: {rollback_error}")
+    reference_curie = job['reference_curie']
+    logger.error(f"Unexpected error processing {reference_curie}: {error}")
+    try:
+        job_change_atp_code(db, job['reference_workflow_tag_id'], "on_failed")
+        return _build_workflow_error_record(db, reference_curie, "N/A", "N/A", mod_abbreviation or "N/A",
+                                            str(error))
+    except Exception as status_error:
+        recover_session(db, status_error)
+        logger.error(f"Could not record the failure of {reference_curie}: {status_error}")
+        return {"mod_abbreviation": mod_abbreviation or "N/A", "mod_cross_ref": "N/A",
+                "reference_curie": reference_curie, "display_name": "N/A", "file_extension": "N/A",
+                "error": str(error)}
+
+
 def main(  # pragma: no cover
     prefer_nxml: bool = True,
     process_supplements: bool = True,
@@ -883,71 +943,78 @@ def main(  # pragma: no cover
         failure_count = 0
         skipped_count = 0
         ref_times: List[float] = []
+        page_provenance_counts.clear()
 
         for idx, job in enumerate(all_jobs, 1):
             ref_start_time = time.time()
-            error_msg: Optional[str] = None
+            mod_abbreviation = None
+            # One job's failure must not end the run: the session is shared, so
+            # recover it and record this job as failed (2026-10-01 stage crash).
+            try:
+                error_msg: Optional[str] = None
 
-            ref_id = job['reference_id']
-            reference_workflow_tag_id = job['reference_workflow_tag_id']
-            mod_id = job['mod_id']
-            reference_curie = job['reference_curie']
+                ref_id = job['reference_id']
+                reference_workflow_tag_id = job['reference_workflow_tag_id']
+                mod_id = job['mod_id']
+                reference_curie = job['reference_curie']
 
-            logger.info(f"Processing {idx}/{total_count}: {reference_curie}")
+                logger.info(f"Processing {idx}/{total_count}: {reference_curie}")
 
-            if mod_id not in mod_abbreviation_from_mod_id:
-                mod_abbreviation = db.query(ModModel.abbreviation).filter(
-                    ModModel.mod_id == mod_id
-                ).one().abbreviation
-                mod_abbreviation_from_mod_id[mod_id] = mod_abbreviation
-            else:
-                mod_abbreviation = mod_abbreviation_from_mod_id[mod_id]
+                if mod_id not in mod_abbreviation_from_mod_id:
+                    mod_abbreviation = db.query(ModModel.abbreviation).filter(
+                        ModModel.mod_id == mod_id
+                    ).one().abbreviation
+                    mod_abbreviation_from_mod_id[mod_id] = mod_abbreviation
+                else:
+                    mod_abbreviation = mod_abbreviation_from_mod_id[mod_id]
 
-            ref_file_info, resolve_error = _resolve_workflow_ref_file_info(
-                db=db,
-                ref_id=ref_id,
-                reference_curie=reference_curie,
-                mod_abbreviation=mod_abbreviation,
-                prefer_nxml=prefer_nxml
-            )
+                ref_file_info, resolve_error = _resolve_workflow_ref_file_info(
+                    db=db,
+                    ref_id=ref_id,
+                    reference_curie=reference_curie,
+                    mod_abbreviation=mod_abbreviation,
+                    prefer_nxml=prefer_nxml
+                )
 
-            if ref_file_info is None:
-                skipped_count += 1
-                error_msg = resolve_error or "Could not resolve reference source file"
-                logger.warning(f"{error_msg} for {reference_curie}; marking job as failed")
-                job_change_atp_code(db, reference_workflow_tag_id, "on_failed")
-                objects_with_errors.append(_build_workflow_error_record(
-                    db, reference_curie, "N/A", "N/A", mod_abbreviation, error_msg
-                ))
-                continue
+                if ref_file_info is None:
+                    error_msg = resolve_error or "Could not resolve reference source file"
+                    logger.warning(f"{error_msg} for {reference_curie}; marking job as failed")
+                    job_change_atp_code(db, reference_workflow_tag_id, "on_failed")
+                    objects_with_errors.append(_build_workflow_error_record(
+                        db, reference_curie, "N/A", "N/A", mod_abbreviation, error_msg
+                    ))
+                    # counted only once its status is recorded, so a failure above
+                    # is counted once, by the handler below
+                    skipped_count += 1
+                    continue
 
-            display_name = ref_file_info["display_name"]
-            file_extension = ref_file_info["file_extension"]
+                display_name = ref_file_info["display_name"]
+                file_extension = ref_file_info["file_extension"]
 
-            # Refresh token if needed
-            token = get_admin_token()
+                success, error_msg = process_single_reference(
+                    db, ref_file_info,
+                    prefer_nxml=prefer_nxml,
+                    process_supplements=process_supplements
+                )
 
-            success, error_msg = process_single_reference(
-                db, ref_file_info, token,
-                prefer_nxml=prefer_nxml,
-                process_supplements=process_supplements
-            )
+                ref_elapsed = time.time() - ref_start_time
+                ref_times.append(ref_elapsed)
 
-            ref_elapsed = time.time() - ref_start_time
-            ref_times.append(ref_elapsed)
-
-            if success:
-                success_count += 1
-                job_change_atp_code(db, reference_workflow_tag_id, "on_success")
-                logger.info(f"Completed {reference_curie} in {ref_elapsed:.2f}s")
-            else:
+                if success:
+                    job_change_atp_code(db, reference_workflow_tag_id, "on_success")
+                    success_count += 1
+                    logger.info(f"Completed {reference_curie} in {ref_elapsed:.2f}s")
+                else:
+                    job_change_atp_code(db, reference_workflow_tag_id, "on_failed")
+                    logger.error(f"Failed {reference_curie} after {ref_elapsed:.2f}s")
+                    objects_with_errors.append(_build_workflow_error_record(
+                        db, reference_curie, display_name, file_extension,
+                        mod_abbreviation, error_msg or "Unknown"
+                    ))
+                    failure_count += 1
+            except Exception as e:
                 failure_count += 1
-                job_change_atp_code(db, reference_workflow_tag_id, "on_failed")
-                logger.error(f"Failed {reference_curie} after {ref_elapsed:.2f}s")
-                objects_with_errors.append(_build_workflow_error_record(
-                    db, reference_curie, display_name, file_extension,
-                    mod_abbreviation, error_msg or "Unknown"
-                ))
+                objects_with_errors.append(_record_unexpected_job_failure(db, job, mod_abbreviation, e))
 
         # Calculate timing statistics
         total_elapsed = time.time() - start_time
@@ -963,6 +1030,7 @@ def main(  # pragma: no cover
         logger.info(f"Successful: {success_count}")
         logger.info(f"Failed: {failure_count}")
         logger.info(f"Skipped (no nXML or main PDF): {skipped_count}")
+        logger.info(_page_provenance_summary())
         logger.info("-" * 60)
         logger.info("Timing Statistics:")
         logger.info(f"  Total time: {total_elapsed:.2f}s ({total_elapsed / 60:.2f} minutes)")
@@ -975,7 +1043,8 @@ def main(  # pragma: no cover
         if objects_with_errors:
             error_message = "Reference to Markdown Conversion Errors (Workflow Mode)\n\n"
             error_message += f"Total: {total_count}, Success: {success_count}, "
-            error_message += f"Failed: {failure_count}, Skipped: {skipped_count}\n\n"
+            error_message += f"Failed: {failure_count}, Skipped: {skipped_count}\n"
+            error_message += f"{_page_provenance_summary()}\n\n"
             error_message += f"Total time: {total_elapsed:.2f}s, Avg per reference: {avg_time:.2f}s\n\n"
             error_message += "Failed conversions:\n"
             for error_obj in objects_with_errors:
@@ -987,6 +1056,16 @@ def main(  # pragma: no cover
             send_report(subject, error_message)
     finally:
         db.close()
+
+
+def set_pdfx_timeout(seconds: int) -> None:  # pragma: no cover
+    """Apply --pdfx-timeout (SCRUM-6863). Every PDFX wait, for main PDFs and supplements,
+    reads it through pdfx_poll_timeout()."""
+    if seconds <= 0:
+        print("Error: --pdfx-timeout must be a positive number of seconds.")
+        exit(1)
+    os.environ["PDFX_POLL_TIMEOUT"] = str(seconds)
+    print(f"Waiting up to {seconds}s for each PDFX job.")
 
 
 if __name__ == '__main__':
@@ -1023,6 +1102,9 @@ Examples:
 
   # Process newest references, skipping those with XML files
   python -m agr_literature_service.lit_processing.pdf2md.pdf2md --newest 50 --skip-xml
+
+  # Retry one slow PDF, waiting up to an hour for PDFX
+  python -m agr_literature_service.lit_processing.pdf2md.pdf2md --limit 1 --pdfx-timeout 3600
         """
     )
     parser.add_argument(
@@ -1066,8 +1148,20 @@ Examples:
         action="store_false",
         help="Skip supplemental PDFs (default: process all supplemental PDFs)"
     )
+    parser.add_argument(
+        "--pdfx-timeout",
+        type=int,
+        metavar="SECONDS",
+        help=(
+            "How long to wait for each PDFX job (default: the PDFX_POLL_TIMEOUT "
+            "environment variable, else 1800)"
+        )
+    )
 
     args = parser.parse_args()
+
+    if args.pdfx_timeout is not None:
+        set_pdfx_timeout(args.pdfx_timeout)
 
     if args.newest and args.since:
         print("Error: Cannot use --newest and --since together. Choose one.")

@@ -3,10 +3,12 @@ import logging
 import tarfile
 import gzip
 import shutil
-from typing import Optional
+import time
+from typing import List, Optional, Tuple
 from urllib import request
+from urllib.error import HTTPError
 import datetime
-from os import environ, path, listdir, remove, makedirs
+from os import environ, path, listdir, remove, makedirs, replace
 from os.path import join as path_join, basename
 import html
 import re
@@ -111,7 +113,57 @@ def chunks(list, size):
         yield list[i:i + size]
 
 
-def download_file(url, file, *, required=False):
+DOWNLOAD_TIMEOUT = 300
+DOWNLOAD_RETRY_WAIT = 60
+DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+
+
+class IncompleteDownloadError(Exception):
+    pass
+
+
+def _is_retryable(error):
+    """A 4xx answer will not change on retry (429, too many requests, may);
+    a dropped connection, timeout or 5xx can."""
+    if isinstance(error, HTTPError):
+        return error.code >= 500 or error.code == 429
+    return True
+
+
+def download_url_to_file(url, file, *, attempts=1, retry_wait=DOWNLOAD_RETRY_WAIT,
+                         timeout=DOWNLOAD_TIMEOUT):
+    """
+    Download url to file, trying up to `attempts` times, and raise the last
+    error if every attempt fails. The file appears only once it is complete.
+
+    The body is streamed to disk and its size checked against Content-Length:
+    a read in chunks, unlike a single read(), returns a short body without
+    error when the server drops the connection. MGI's server does that to its
+    271 MB reference file now and then (SCRUM-6846), mid-transfer.
+    """
+    part_file = file + ".part"
+    for attempt in range(1, attempts + 1):
+        try:
+            with request.urlopen(url, timeout=timeout) as response, open(part_file, "wb") as fh:
+                expected = response.headers.get("Content-Length")
+                shutil.copyfileobj(response, fh, DOWNLOAD_CHUNK_SIZE)
+                received = fh.tell()
+            if expected is not None and received != int(expected):
+                raise IncompleteDownloadError(f"got {received} of {expected} bytes")
+            replace(part_file, file)
+            return
+        except Exception as e:
+            if path.exists(part_file):
+                remove(part_file)
+            if attempt == attempts or not _is_retryable(e):
+                raise
+            wait = retry_wait * attempt
+            logger.warning("Download attempt %d of %d failed for %s: %s; retrying in %d s",
+                           attempt, attempts, url, e, wait)
+            time.sleep(wait)
+
+
+def download_file(url, file, *, required=False, attempts=1):
     """
     Download file from URL to local path.
 
@@ -120,10 +172,7 @@ def download_file(url, file, *, required=False):
     """
     try:
         logger.info("Downloading %s", url)
-        req = request.urlopen(url)
-        data = req.read()
-        with open(file, "wb") as fh:
-            fh.write(data)
+        download_url_to_file(url, file, attempts=attempts)
         return True
 
     except Exception as e:
@@ -214,6 +263,29 @@ THUMBNAIL_MAX_SIZE_BYTES = {
     'jpeg': 15000,
 }
 
+# High-throughput supplement datasets (SCRUM-6612): a large tabular/text
+# supplement is an HTP data file (screen results, gene lists), not prose for
+# curation. Files of these extensions STRICTLY LARGER than the threshold are
+# classed htp_supplement instead of supplement, so the conversion /
+# entity-extraction pipeline — which selects its sources by file_class —
+# leaves them alone. Thresholds per the ticket: 0.5 MB for text-family files,
+# 1 MB for Excel (xls added at the curators' request, same rule as xlsx).
+HTP_SUPPLEMENT_MIN_BYTES = {
+    'txt': 500_000,
+    'text': 500_000,
+    'tsv': 500_000,
+    'csv': 500_000,
+    'xls': 1_000_000,
+    'xlsx': 1_000_000,
+}
+
+
+def is_htp_supplement_by_size(file_extension, file_size):
+    """True when a supplement of this extension/size is a high-throughput
+    data file. Size unknown -> False (stay a plain supplement)."""
+    min_bytes = HTP_SUPPLEMENT_MIN_BYTES.get(file_extension.lower())
+    return min_bytes is not None and file_size is not None and file_size > min_bytes
+
 
 def is_thumbnail_by_size(file_extension, file_size):
     """Return True if an image of this extension and size is a thumbnail."""
@@ -293,14 +365,11 @@ def is_paired_thumbnail(file_extension, file_size, sibling_sizes):
 
 def classify_pmc_file(file_name, file_extension, file_size=None, sibling_sizes=None,
                       sibling_display_names=None):
-
-    """
-    image_related_file_extensions = [
-        'jpg', 'jpeg', 'gif', 'tif', 'tiff', 'png',
-        'eps', 'ai', 'bmp', 'svg', 'webp', 'emf'
-    ]
-    """
-    image_related_file_extensions = ['jpg', 'jpeg', 'gif', 'tif', 'tiff', 'png']
+    # webp: the PMC Cloud Service article datasets (which replaced the FTP/OA
+    # packages in August 2026) ship figures as .webp, one per figure with no
+    # thumbnail sibling, so webp is name-classified only - it has no entry in
+    # THUMBNAIL_MAX_SIZE_BYTES and no paired-thumbnail rule (SCRUM-6606).
+    image_related_file_extensions = ['jpg', 'jpeg', 'gif', 'tif', 'tiff', 'png', 'webp']
     ext = file_extension.lower()
     if ext == "nxml":
         return "nXML"
@@ -331,6 +400,12 @@ def classify_pmc_file(file_name, file_extension, file_size=None, sibling_sizes=N
         if is_print_bw(file_name) and has_color_twin(file_name, sibling_display_names):
             return "bw_duplicate"
         return "figure"
+    # Large tabular/text supplements are HTP data files (SCRUM-6612). The
+    # root-name overrides in determine_file_class still run after this, so a
+    # full-text txt matching the package's XML root keeps its 'txt' class
+    # regardless of size.
+    if is_htp_supplement_by_size(ext, file_size):
+        return "htp_supplement"
     return "supplement"
 
 
@@ -345,6 +420,45 @@ class ExcludeListUnavailableError(RuntimeError):
         self.mod = mod
         self.url = url
         self.error = error
+
+
+# The root element of a PubMed baseline/update file. From the 2027 baseline it
+# carries namespace declarations (<PubmedArticleSet xmlns:xlink=... xmlns:mml=...>),
+# so it can't be matched as the bare "<PubmedArticleSet>" (SCRUM-7056).
+PUBMED_ARTICLE_SET_START = re.compile(r'<PubmedArticleSet\b[^>]*>')
+PUBMED_PMID = re.compile(r'<PMID Version="1">(\d+)</PMID>')
+
+
+def split_pubmed_file(content: str) -> Tuple[str, str, List[str], str]:
+    """Split a PubMed baseline/update file into (header, root start tag,
+    article records, what follows the last article).
+
+    The header is the XML declaration and DOCTYPE. Each record is the text of
+    one PubmedArticle without its closing tag; the last part holds the
+    DeleteCitation block of an update file.
+    """
+    match = PUBMED_ARTICLE_SET_START.search(content)
+    if match is None:
+        raise ValueError("no <PubmedArticleSet> element in the PubMed file")
+    records = content[match.end():].split("</PubmedArticle>")
+    end_of_content = records.pop()
+    return content[:match.start()], match.group(0), records, end_of_content
+
+
+def get_record_pmid(record: str) -> Optional[str]:
+    """The PMID of an article record: the first <PMID Version="1"> in it is the
+    MedlineCitation's (CommentsCorrections PMIDs come later)."""
+    match = PUBMED_PMID.search(record)
+    return match.group(1) if match else None
+
+
+def get_deleted_pmids(end_of_content: str) -> List[str]:
+    """The PMIDs in the DeleteCitation block after the last article, however
+    the lines are indented."""
+    if "<DeleteCitation>" not in end_of_content:
+        return []
+    block = end_of_content.split("<DeleteCitation>", 1)[1].split("</DeleteCitation>", 1)[0]
+    return PUBMED_PMID.findall(block)
 
 
 def get_pmids_from_exclude_list(mod=None):

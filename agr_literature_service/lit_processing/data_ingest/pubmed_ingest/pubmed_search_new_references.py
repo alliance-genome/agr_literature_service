@@ -5,7 +5,7 @@ import time
 import urllib
 from datetime import datetime, timedelta
 from os import environ, makedirs, path
-from typing import Set
+from typing import List, Set
 
 import requests
 from dotenv import load_dotenv
@@ -13,6 +13,8 @@ from dotenv import load_dotenv
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.get_pubmed_xml import download_pubmed_xml
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.xml_to_json import generate_json
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.sanitize_pubmed_json import sanitize_pubmed_json_list
+from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.pubmed_update_references_single_mod import \
+    refresh_pmids_from_pubmed
 from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references
 from agr_literature_service.lit_processing.utils.s3_utils import upload_xml_file_to_s3
 from agr_literature_service.lit_processing.data_ingest.utils.db_write_utils import \
@@ -449,6 +451,11 @@ def query_mods(input_mod, reldate):  # noqa: C901
     not_loaded_pmids4mod = {}
     pmids4mod = {}
     pmids4mod['all'] = set()
+    # set per MOD below, but only once its PubMed query succeeds
+    log_path = None
+    log_url = None
+    bad_date_published = []  # type: List
+    failed_mods = []
 
     exclude_pmids = get_pmids_from_exclude_list()
 
@@ -486,6 +493,7 @@ def query_mods(input_mod, reldate):  # noqa: C901
             pmid_group = query_pubmed_for_mod(mod, term, reldate_days, api_key)
         except Exception as e:
             logger.error(f"Failed to query PubMed for {mod}: {e}. Skipping this MOD.")
+            failed_mods.append(mod)
             continue
         logger.info(f"Total PMIDs retrieved for {mod}: {len(pmid_group)}")
 
@@ -553,11 +561,13 @@ def query_mods(input_mod, reldate):  # noqa: C901
         download_pubmed_xml(pmids_to_process)
         generate_json(pmids_to_process, [])
 
-        (log_path, log_url, not_loaded_pmids) = check_handle_duplicate(db_session, mod,
-                                                                       pmids_to_process,
-                                                                       xref_ref,
-                                                                       ref_xref_valid,
-                                                                       logger)
+        (log_path, log_url, not_loaded_pmids, attached_pmids) = check_handle_duplicate(db_session, mod,
+                                                                                       pmids_to_process,
+                                                                                       xref_ref,
+                                                                                       ref_xref_valid,
+                                                                                       logger)
+        # PMIDs attached to existing (e.g. DQM) references get their PubMed data now
+        refresh_pmids_from_pubmed(attached_pmids, logger)
 
         not_loaded_pmids4mod[mod] = not_loaded_pmids
         for pmid in pmids_to_process:
@@ -591,7 +601,7 @@ def query_mods(input_mod, reldate):  # noqa: C901
     process_retracted_papers(db_session, logger)
     logger.info("Sending Report")
     send_pubmed_search_report(pmids4mod, mods_to_query, log_path, log_url, not_loaded_pmids4mod,
-                              bad_date_published)
+                              bad_date_published, failed_mods=failed_mods)
 
     # do not need to recursively process downloading errata and corrections,
     # but if they exist, connect them.

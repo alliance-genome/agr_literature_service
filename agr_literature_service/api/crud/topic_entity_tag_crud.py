@@ -14,10 +14,11 @@ from time import perf_counter
 from dateutil import parser as date_parser
 from fastapi import HTTPException, status
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import case, and_, or_, func, create_engine, select, text, inspect as sa_inspect
+from sqlalchemy import case, and_, or_, func, create_engine, select, text, cast, String, \
+    inspect as sa_inspect
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, selectinload, sessionmaker, noload
+from sqlalchemy.orm import Session, Query as OrmQuery, joinedload, selectinload, sessionmaker, noload
 
 from agr_literature_service.api.crud.topic_entity_tag_utils import get_reference_id_from_curie_or_id, \
     get_sorted_column_values, \
@@ -27,26 +28,30 @@ from agr_literature_service.api.crud.topic_entity_tag_utils import get_reference
     get_user_display_name_map
 from agr_literature_service.api.database.config import SQLALCHEMY_DATABASE_URL
 from agr_literature_service.api.models import (
-    TopicEntityTagModel, WorkflowTagModel, ModCorpusAssociationModel,
-    ReferenceModel, TagSourceModel, ModModel, CrossReferenceModel
+    TopicEntityTagModel, ModCorpusAssociationModel,
+    ReferenceModel, TagSourceModel, ModModel, CrossReferenceModel, WorkflowTagModel
 )
 from agr_literature_service.api.models.ml_model_model import MLModel
 from agr_literature_service.api.models.topic_entity_tag_model import topic_entity_tag_validation
-from agr_literature_service.api.crud.workflow_tag_crud import get_workflow_tags_from_process, \
-    get_current_workflow_status
+from agr_literature_service.api.crud.workflow_tag_crud import get_current_workflow_status, \
+    transition_to_workflow_status, normalize_reference_identifier
 from agr_literature_service.api.models.audited_model import (
+    audited_columns_sql,
     get_default_user_value,
     impute_audit_user_ids,
     disable_set_updated_by_onupdate,
     disable_set_date_updated_onupdate
 )
 from agr_cognito_py import ModAccess, MOD_ACCESS_ABBR
-from agr_literature_service.api.schemas.topic_entity_tag_schemas import (TopicEntityTagSchemaPost,
+from agr_literature_service.api.schemas.topic_entity_tag_schemas import (TopicEntityTagBatchRequest,
+                                                                         TopicEntityTagBatchResponse,
+                                                                         TopicEntityTagSchemaPost,
                                                                          TopicEntityTagSchemaUpdate)
 from agr_literature_service.lit_processing.utils.email_utils import send_email
 from agr_literature_service.api.crud.ateam_db_helpers import atp_return_invalid_ids
 from agr_literature_service.api.crud.user_utils import map_to_user_id, map_to_existing_user_id
-from agr_literature_service.api.crud.tag_source_crud import get_or_create_abc_source
+from agr_literature_service.api.crud.tag_source_crud import get_or_create_abc_source, \
+    CURATOR_VALIDATION_TYPE, CURATOR_VALIDATION_SOURCE_EVIDENCE_ASSERTION, CURATOR_VALIDATION_SOURCE_METHOD
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +83,24 @@ TET_REVALIDATION_LOCK_NAMESPACE = 6475
 # single-reference lock can ever collide with the whole-table sweep's key.
 TET_REVALIDATION_SWEEP_KEY = 0
 
+
+def lock_reference_tags(db: Session, reference_id: int) -> None:
+    """Take the per-reference tag lock for the rest of the current transaction.
+
+    Taken by tag creation, the curator validate path and single-reference
+    revalidation; patch_tag and destroy_tag get it through their revalidation. It
+    serialises those writers only: code that writes tag rows without going through
+    them is not covered, and no database constraint backs it. It is transaction-scoped, so
+    each commit or rollback releases it, and re-entrant within one transaction, so a
+    caller that already holds it can call into code that takes it again.
+
+    Take it BEFORE writing or deleting any tag row of the reference. A transaction
+    that holds a tag row lock and then waits here can deadlock against a
+    revalidation that holds this lock and is about to update that row.
+    """
+    db.execute(select(func.pg_advisory_xact_lock(TET_REVALIDATION_LOCK_NAMESPACE, reference_id)))
+
+
 # SCRUM-6474: what the completion email says for each run_revalidation outcome. Only
 # "completed" means work was actually done -- this endpoint's email is the sole feedback
 # an admin gets, so it must not report success for a run that returned early or died.
@@ -103,24 +126,52 @@ TET_CURIE_FIELDS = ['topic', 'entity_type', 'display_tag', 'entity', 'species',
                     'data_context']
 TET_SOURCE_CURIE_FIELDS = ['source_evidence_assertion']
 
+# workflow terms the TET paths set through transitions (SCRUM-6845)
+MANUAL_INDEXING_PROCESS_ATP = "ATP:0000273"
+FILE_NEEDED_ATP = "ATP:0000141"
+
+# SCRUM-6672: a curator's "no genetic data" verdict (negated "genetic data" topic) marks
+# the paper "won't manually index" with the curation tag "no genetic data", for these MODs.
+NO_GENETIC_DATA_TOPIC = "ATP:0000402"
+WONT_MANUALLY_INDEX_ATP = "ATP:0000343"
+NO_GENETIC_DATA_CURATION_TAG = "ATP:0000207"
+NO_GENETIC_DATA_WFT_MODS = {"FB"}
+
 # SCRUM-6183: data_novelty term "existing data" used on the companion pure entity
 # tag auto-created from a positive mixed topic+entity tag.
 EXISTING_DATA_NOVELTY_ATP = "ATP:0000334"
 
-# SCRUM-5697: data_context is a hierarchy, not a flat set of alternatives.
+# SCRUM-5697 / SCRUM-6815: data_context is a hierarchy, not a flat set of
+# alternatives. Since the 2026-10-30 ATP release:
 #     ATP:0000323  data context
 #     |-- ATP:0000324  mentioned data
 #     |   |-- ATP:0000360  background information
-#     |   +-- ATP:0000325  experimentally studied data
-#     +-- ATP:0000326  marker data
-#         |-- ATP:0000328  expression marker
-#         +-- ATP:0000327  genetic marker
-# The four leaves are what the editor offers as curation choices, but they are
-# not the only values stored: WB topic tags legitimately carry the ATP:0000323
-# root (see resolve_default_data_context below).
-# "Experimentally studied data" is the default the server applies wherever it
-# synthesises a tag rather than taking one from a client.
-EXPERIMENTALLY_STUDIED_DATA_CONTEXT_ATP = "ATP:0000325"
+#     |   +-- ATP:0000405  experimental data
+#     |       |-- ATP:0000406  experimentally studied entity (-> 407, 408)
+#     |       +-- ATP:0000409  supporting experimental entity (-> 327, 328, 410)
+#     +-- ATP:0000404  nomenclature error
+# ATP:0000325 "experimentally studied data", the previous default, was
+# deprecated with no parent and no replacement; every MOD moved off it together
+# (SCRUM-6815), with a backfill of the stored tags.
+EXPERIMENTAL_DATA_CONTEXT_ATP = "ATP:0000405"
+EXPERIMENTALLY_STUDIED_ENTITY_DATA_CONTEXT_ATP = "ATP:0000406"
+
+# The data_context for a tag no ml_model speaks for (curator and author entry,
+# the MOD loaders), as (topic-only tag, tag with an entity), by the MOD that made
+# it. Curation policy from SCRUM-6815: FB asked for experimental data on
+# everything; ZFIN and WB for experimental data on topic tags and experimentally
+# studied entities on entity tags (WB topic tags used the ATP:0000323 root until
+# Kimberly's answer on 2026-11-10). The backfill applied the same table, and it
+# has to keep agreeing with the stored rows: check_for_duplicate_tags keys on
+# data_context, so a default that disagrees turns would-be 409s into
+# duplicates. Keep in step with DATA_CONTEXT_DEFAULTS in the UI
+# (dataContextDefaults.js).
+DATA_CONTEXT_DEFAULTS: Dict[str, Tuple[str, str]] = {
+    "WB": (EXPERIMENTAL_DATA_CONTEXT_ATP, EXPERIMENTALLY_STUDIED_ENTITY_DATA_CONTEXT_ATP),
+    "FB": (EXPERIMENTAL_DATA_CONTEXT_ATP, EXPERIMENTAL_DATA_CONTEXT_ATP),
+    "ZFIN": (EXPERIMENTAL_DATA_CONTEXT_ATP, EXPERIMENTALLY_STUDIED_ENTITY_DATA_CONTEXT_ATP),
+}
+DATA_CONTEXT_DEFAULT_OTHER_MODS: Tuple[str, str] = (EXPERIMENTAL_DATA_CONTEXT_ATP, EXPERIMENTAL_DATA_CONTEXT_ATP)
 
 # SCRUM-6242 (increment 5): the curator validation written by the grid's
 # Validation column. These mirror exactly what the UI (CellValidationStrip /
@@ -132,30 +183,42 @@ EXPERIMENTALLY_STUDIED_DATA_CONTEXT_ATP = "ATP:0000325"
 # helper (SCRUM-6518). Only these two are still used here: they describe the TET
 # rows the validation path writes, not the source itself.
 CURATOR_VALIDATION_DATA_NOVELTY = "ATP:0000335"
-CURATOR_VALIDATION_DATA_CONTEXT = EXPERIMENTALLY_STUDIED_DATA_CONTEXT_ATP
+# SCRUM-6815: ATP:0000405 for every MOD. A positive tag validates tags whose
+# data_context is the same or an ancestor, and a more specific one is validated
+# by it, so this one value covers older WB topic tags at the ATP:0000323 root, ATP:0000405 tags
+# and ATP:0000406 entity tags alike.
+CURATOR_VALIDATION_DATA_CONTEXT = EXPERIMENTAL_DATA_CONTEXT_ATP
 
 
-def resolve_default_data_context(db: Session, topic_entity_tag_data: dict) -> str:
+def default_data_context_for_mod(mod_abbreviation: Optional[str], has_entity: bool) -> str:
+    """The data_context for a tag no ml_model speaks for, from DATA_CONTEXT_DEFAULTS."""
+    topic_only, with_entity = DATA_CONTEXT_DEFAULTS.get(mod_abbreviation or "", DATA_CONTEXT_DEFAULT_OTHER_MODS)
+    return with_entity if has_entity else topic_only
+
+
+def resolve_default_data_context(db: Session, topic_entity_tag_data: dict,
+                                 mod_abbreviation: Optional[str] = None) -> str:
     """The data_context to store when the client sent none.
 
     SCRUM-5697. The ml_model row is authoritative. A pipeline's data-context
     policy is curation policy, decided per MOD and per model kind (WB's topic
-    classifiers carry ATP:0000323, its entity extractors ATP:0000325), so it
+    entity extraction models carry ATP:0000406, FB's classifiers ATP:0000405), so it
     belongs on ``ml_model.data_context`` rather than in each producer's code.
     Reading it here means a tag created from a model inherits that policy even
     when the producer never sends the field, and changing the policy is an
     ml_model update rather than a release of every pipeline.
 
-    Falls back to the module constant in the two cases where a model cannot
-    answer: the tag was not created from a model at all (curator and author
-    entry, the MOD loaders), or the model carries no data_context of its own.
+    Falls back to the MOD's default (default_data_context_for_mod) in the two
+    cases where a model cannot answer: the tag was not created from a model at
+    all (curator and author entry, the MOD loaders), or the model carries no
+    data_context of its own.
     """
     ml_model_id = topic_entity_tag_data.get('ml_model_id')
     if ml_model_id is not None:
         ml_model = db.get(MLModel, ml_model_id)
         if ml_model is not None and ml_model.data_context:
             return str(ml_model.data_context)
-    return EXPERIMENTALLY_STUDIED_DATA_CONTEXT_ATP
+    return default_data_context_for_mod(mod_abbreviation, bool(topic_entity_tag_data.get('entity')))
 
 
 def set_provider_derived_fields(db: Session, topic_entity_tag_data: dict,
@@ -170,7 +233,8 @@ def set_provider_derived_fields(db: Session, topic_entity_tag_data: dict,
     nothing. Every other provider supplies data_novelty itself (a 404 if
     missing, since the column is non-null) and gets its species checked.
     """
-    if source.secondary_data_provider.abbreviation == "SGD":
+    mod_abbreviation = source.secondary_data_provider.abbreviation
+    if mod_abbreviation == "SGD":
         check_and_set_sgd_display_tag(topic_entity_tag_data)
         if topic_entity_tag_data['topic'] == topic_entity_tag_data['entity_type']:
             topic_entity_tag_data['data_novelty'] = 'ATP:0000334'
@@ -180,7 +244,7 @@ def set_provider_derived_fields(db: Session, topic_entity_tag_data: dict,
         # explicit data_context is theirs to choose and is left alone.
         if topic_entity_tag_data.get('data_context') is None:
             topic_entity_tag_data['data_context'] = resolve_default_data_context(
-                db, topic_entity_tag_data)
+                db, topic_entity_tag_data, mod_abbreviation)
         return
 
     if topic_entity_tag_data.get('data_novelty') is None:
@@ -195,14 +259,28 @@ def set_provider_derived_fields(db: Session, topic_entity_tag_data: dict,
         # mismatch there turns would-be 409s into duplicate rows. An explicit
         # value from the client always wins; this only fills a gap.
         topic_entity_tag_data['data_context'] = resolve_default_data_context(
-            db, topic_entity_tag_data)
+            db, topic_entity_tag_data, mod_abbreviation)
     check_and_set_species(topic_entity_tag_data)
 
 
 def create_tag(db: Session, topic_entity_tag: TopicEntityTagSchemaPost,
-               validate_on_insert: bool = True) -> Tuple[int, bool]:
+               validate_on_insert: bool = True, commit: bool = True,
+               add_companion: Optional[bool] = None) -> Tuple[int, bool]:
     """
     Create a new topic entity tag.
+
+    All of it -- the tag, adding the paper to the MOD corpus, the manual indexing
+    workflow tag, validation and the companion entity tag -- is one transaction
+    (SCRUM-6851). An error therefore means nothing was stored, and the caller can
+    retry. With ``commit=True`` (the default) create_tag owns the transaction: it
+    commits on success and rolls back on any error, a 409 included. ``commit=False``
+    is for a caller that has more to do in the same transaction (validate_topic):
+    create_tag then neither commits nor rolls back, and the caller does both.
+
+    ``add_companion`` creates the SCRUM-6183 companion entity tag; None means "as
+    ``validate_on_insert``" (bulk import and merge copies get none). The batch endpoint
+    passes ``validate_on_insert=False, add_companion=True``: it validates once, at the
+    end, companions included (SCRUM-4141).
 
     Returns ``(topic_entity_tag_id, was_upsert)``:
       - ``(new_id, False)``       — a new tag was created (caller should return 201).
@@ -249,7 +327,7 @@ def create_tag(db: Session, topic_entity_tag: TopicEntityTagSchemaPost,
     invalid_atp_ids = atp_return_invalid_ids(atp_ids_filtered)
     if len(invalid_atp_ids) > 0:
         message = " ".join(f"{id} is not valid." for id in invalid_atp_ids if id is not None)
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"{message}")
 
     # Validate ml_model_id if provided
@@ -259,87 +337,130 @@ def create_tag(db: Session, topic_entity_tag: TopicEntityTagSchemaPost,
         ml_model = db.query(MLModel).filter(MLModel.ml_model_id == ml_model_id).first()
         if not ml_model:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"ML model with ID {ml_model_id} not found"
             )
         topic_entity_tag_data["ml_model_id"] = ml_model.ml_model_id
 
     logger.info("Adding audited object users")
     add_audited_object_users_if_not_exist(db, topic_entity_tag_data)
+    # SCRUM-6851: hold the reference's tag lock from the duplicate check through the
+    # insert's commit. Without it two identical requests in flight together (a client
+    # retrying after a timeout while the first is still running) both pass the check
+    # and both insert, since no unique constraint covers a tag. With it the second
+    # waits, then finds the first one's row and gets the usual 409 "duplicate" with
+    # its id, so a resend is safe. Taken after the user rows above on purpose: only
+    # the tag rows of this reference must never be locked before it.
+    lock_reference_tags(db, reference_id)
     logger.info("Checking for duplicate tags")
     # check_for_duplicate_tags raises HTTPException(409) on conflict branches, or
     # returns the existing tag id when the request was absorbed as an in-place note
     # append (upsert). Returns None when no duplicate exists.
-    duplicate_check_result = check_for_duplicate_tags(db, topic_entity_tag_data, source, reference_id, force_insertion)
+    duplicate_check_result = _check_for_duplicate_tags_in_transaction(
+        db, topic_entity_tag_data, source, reference_id, force_insertion, commit)
     if duplicate_check_result is not None:
         logger.info("Duplicate tag absorbed as upsert, returning existing id")
+        if commit:
+            db.commit()
         return (duplicate_check_result, True)
     new_db_obj = TopicEntityTagModel(**topic_entity_tag_data)
 
     try:
         logger.info("Adding new tag to database")
         db.add(new_db_obj)
-        db.commit()
-        logger.info("Tag committed, refreshing with tag_source")
-        # Optimize: Eagerly load tag_source to avoid lazy loading during validation
-        db.refresh(new_db_obj, ['tag_source'])
+        db.flush()
+        # Optimize: Eagerly load tag_source to avoid lazy loading during validation.
+        # created_by/updated_by are the labels the audit listener resolved on insert;
+        # read back here because the companion-tag check below keys on them.
+        db.refresh(new_db_obj, ['tag_source', 'created_by', 'updated_by'])
 
         logger.info("Adding paper to MOD if needed")
         mod_id = get_mod_id_from_mod_abbreviation(db, source.secondary_data_provider.abbreviation)
         add_paper_to_mod_if_not_already(db, reference_curie, reference_id,
                                         source.secondary_data_provider.abbreviation,
-                                        mod_id)
+                                        mod_id, commit=False)
         logger.info("Updating manual indexing workflow tag")
-        update_manual_indexing_workflow_tag(db, mod_id, reference_id, index_wft)
+        update_manual_indexing_workflow_tag(db, source.secondary_data_provider.abbreviation, reference_id,
+                                            index_wft, commit=False)
+        # SCRUM-6672: runs after index_wft on purpose, so a curator's "no genetic data" verdict
+        # wins over a manual indexing status sent in the same request (only SGD sends index_wft
+        # today, and the trigger is FB-only).
+        add_no_genetic_data_workflow_tag(db, new_db_obj)
         if validate_on_insert:
             logger.info("Starting tag validation")
-            # SCRUM-6474: take the same per-reference lock revalidation uses, so this
-            # tag's edges cannot be written while a PATCH or DELETE on the same paper is
-            # midway through its delete-and-rebuild. run_revalidation snapshots the
-            # reference's tag ids *after* taking the lock and then deletes every edge with
-            # one of those ids on either side; an unlocked insert landing in that window
-            # had all of its edges deleted (each has an existing tag on one side) and none
-            # recreated, because the rebuild iterates the same snapshot. The tag was left
-            # with no validation edges and stale rollups until the next sweep.
-            # Transaction-scoped, so validate_tags' own commit below releases it.
-            db.execute(select(func.pg_advisory_xact_lock(
-                TET_REVALIDATION_LOCK_NAMESPACE, reference_id)))
-            validate_tags(db=db, new_tag_obj=new_db_obj)
+            # SCRUM-6474: this tag's edges must not be written while a PATCH or DELETE on
+            # the same paper is midway through its delete-and-rebuild. run_revalidation
+            # snapshots the reference's tag ids *after* taking the reference lock and then
+            # deletes every edge with one of those ids on either side; an unlocked insert
+            # landing in that window had all of its edges deleted and none recreated. The
+            # lock taken before the duplicate check above is still held: nothing in this
+            # transaction has committed since (SCRUM-6851).
+            validate_tags(db=db, new_tag_obj=new_db_obj, commit_changes=False)
             logger.info("Tag validation completed")
-            # SCRUM-6183: when a curator creates a positive mixed topic+entity tag, also
-            # create a companion pure entity tag (topic == entity_type) so they don't have
-            # to add it by hand. Gated on validate_on_insert so it only fires for the
-            # interactive create path (the router) and not for bulk reference import or
-            # reference-merge copies, which pass validate_on_insert=False. SGD is excluded
-            # (it has its own data_novelty/display handling). Pipeline-generated tags are
-            # excluded too: the companion is only for tags a human curator made, and
-            # pipeline/script-created tags have created_by/updated_by users.id values that
-            # are not the AGRKB: curies humans get (so the curator-only auto-creation does
-            # not flood the DB with companion tags for machine-generated mixed tags).
-            is_mixed = (topic_entity_tag_data.get("entity") is not None
-                        and topic_entity_tag_data.get("entity_type") is not None
-                        and topic_entity_tag_data.get("entity_type") != topic_entity_tag_data["topic"])
-            is_positive = topic_entity_tag_data.get("negated") is False
-            is_sgd = source.secondary_data_provider.abbreviation == "SGD"
-            # Read the final persisted creator/updater off the committed row: when
-            # updated_by is omitted on the request, the audited-model before_insert
-            # event copies created_by into updated_by on new_db_obj (not on the dict
-            # above), so new_db_obj holds the authoritative users.id values.
-            created_by = new_db_obj.created_by or ""
-            updated_by = new_db_obj.updated_by or ""
-            is_human = created_by.startswith("AGRKB:") and updated_by.startswith("AGRKB:")
-            if is_mixed and is_positive and not is_sgd and is_human:
-                logger.info("Creating companion entity tag for mixed topic+entity tag")
-                create_entity_tag_for_mixed_tag(db, topic_entity_tag_data, reference_id)
+        _add_companion_entity_tag_if_needed(db, topic_entity_tag_data, source, new_db_obj, reference_id,
+                                            validate_on_insert, add_companion)
+        if commit:
+            db.commit()
         logger.info("create_tag completed successfully")
         return (new_db_obj.topic_entity_tag_id, False)
-    except (IntegrityError, HTTPException) as e:
-        db.rollback()
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                            detail=f"invalid request: {e}")
+    except Exception as e:
+        if commit:
+            db.rollback()
+        if isinstance(e, (IntegrityError, HTTPException)):
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                detail=f"invalid request: {e}")
+        raise
 
 
-def create_entity_tag_for_mixed_tag(db: Session, mixed_tag_data: dict, reference_id: int):
+def _add_companion_entity_tag_if_needed(db: Session, topic_entity_tag_data: dict, source: TagSourceModel,
+                                        new_db_obj: TopicEntityTagModel, reference_id: int,
+                                        validate_on_insert: bool, add_companion: Optional[bool]):
+    if not (validate_on_insert if add_companion is None else add_companion):
+        return
+    # SCRUM-6183: when a curator creates a positive mixed topic+entity tag, also
+    # create a companion pure entity tag (topic == entity_type) so they don't have
+    # to add it by hand. Gated on add_companion (default: validate_on_insert) so it
+    # fires for the interactive create paths (the router and the batch endpoint,
+    # SCRUM-4141) and not for bulk reference import or reference-merge copies, which
+    # pass validate_on_insert=False. SGD is excluded
+    # (it has its own data_novelty/display handling). Pipeline-generated tags are
+    # excluded too: the companion is only for tags a human curator made, and
+    # pipeline/script-created tags have created_by/updated_by users.id values that
+    # are not the AGRKB: curies humans get (so the curator-only auto-creation does
+    # not flood the DB with companion tags for machine-generated mixed tags).
+    is_mixed = (topic_entity_tag_data.get("entity") is not None
+                and topic_entity_tag_data.get("entity_type") is not None
+                and topic_entity_tag_data.get("entity_type") != topic_entity_tag_data["topic"])
+    is_positive = topic_entity_tag_data.get("negated") is False
+    is_sgd = source.secondary_data_provider.abbreviation == "SGD"
+    # Read the final persisted creator/updater off the inserted row: when
+    # updated_by is omitted on the request, the audited-model before_insert
+    # event copies created_by into updated_by on new_db_obj (not on the dict
+    # above), so new_db_obj holds the authoritative users.id values.
+    created_by = new_db_obj.created_by or ""
+    updated_by = new_db_obj.updated_by or ""
+    is_human = created_by.startswith("AGRKB:") and updated_by.startswith("AGRKB:")
+    if is_mixed and is_positive and not is_sgd and is_human:
+        logger.info("Creating companion entity tag for mixed topic+entity tag")
+        create_entity_tag_for_mixed_tag(db, topic_entity_tag_data, reference_id, validate=validate_on_insert)
+
+
+def _check_for_duplicate_tags_in_transaction(db: Session, topic_entity_tag_data: dict, source: TagSourceModel,
+                                             reference_id: int, force_insertion, commit: bool):
+    """check_for_duplicate_tags, rolling back on its 409 when create_tag owns the
+    transaction (``commit``). That also releases the reference lock: loaders catch the
+    409 and carry on, and would otherwise hold one lock per duplicate reference until
+    their next commit, blocking curators on those papers (SCRUM-6851)."""
+    try:
+        return check_for_duplicate_tags(db, topic_entity_tag_data, source, reference_id, force_insertion)
+    except HTTPException:
+        if commit:
+            db.rollback()
+        raise
+
+
+def create_entity_tag_for_mixed_tag(db: Session, mixed_tag_data: dict, reference_id: int,
+                                    validate: bool = True):
     """SCRUM-6183: create the companion "pure entity" tag for a just-created positive
     mixed topic+entity tag.
 
@@ -352,11 +473,12 @@ def create_entity_tag_for_mixed_tag(db: Session, mixed_tag_data: dict, reference
     semantically-redundant entity tag for the same entity, and it matches the
     back-fill's existence check.
 
-    Non-fatal: any failure is logged and rolled back so it never disturbs the
-    already-committed parent tag. The caller excludes SGD. The companion is itself
-    ``topic == entity_type`` so it does not re-trigger this logic.
+    Non-fatal: it runs in a savepoint, so a failure is logged and rolls back the
+    companion alone, never the parent tag in the same transaction (SCRUM-6851).
+    Nothing here commits; create_tag does. The caller excludes SGD. The companion is
+    itself ``topic == entity_type`` so it does not re-trigger this logic.
     """
-    committed = False
+    savepoint = db.begin_nested()
     try:
         entity_type = mixed_tag_data["entity_type"]
         entity = mixed_tag_data["entity"]
@@ -368,6 +490,7 @@ def create_entity_tag_for_mixed_tag(db: Session, mixed_tag_data: dict, reference
         ).first()
         if existing is not None:
             logger.info("Companion entity tag already exists; nothing to create")
+            savepoint.commit()
             return
         entity_tag_data = copy.copy(mixed_tag_data)
         entity_tag_data["topic"] = entity_type
@@ -384,21 +507,17 @@ def create_entity_tag_for_mixed_tag(db: Session, mixed_tag_data: dict, reference
             entity_tag_data[field] = None
         new_db_obj = TopicEntityTagModel(**entity_tag_data)
         db.add(new_db_obj)
-        db.commit()
-        committed = True
+        db.flush()
         db.refresh(new_db_obj, ['tag_source'])
-        validate_tags(db=db, new_tag_obj=new_db_obj)
+        if validate:  # otherwise the caller revalidates the reference (the batch endpoint)
+            validate_tags(db=db, new_tag_obj=new_db_obj, commit_changes=False)
+        savepoint.commit()
         logger.info(f"Created companion entity tag {new_db_obj.topic_entity_tag_id}")
     except Exception as e:
-        # Non-fatal: the parent tag is already committed, so a companion failure must
-        # never surface to the caller. Roll back only the companion's pending work.
-        db.rollback()
-        if committed:
-            # The companion row was already written; only the post-insert validation
-            # failed, so the row persists (validation can be recomputed later).
-            logger.warning(f"Companion entity tag written but validation failed: {e}")
-        else:
-            logger.warning(f"Companion entity tag not created, skipping: {e}")
+        # Non-fatal: a companion failure must never surface to the caller or undo the
+        # parent tag. Roll back to the savepoint, which drops the companion only.
+        savepoint.rollback()
+        logger.warning(f"Companion entity tag not created, skipping: {e}")
 
 
 def set_indexing_status_for_no_tet_data(db: Session, mod_abbreviation, reference_curie, uid):
@@ -406,34 +525,183 @@ def set_indexing_status_for_no_tet_data(db: Session, mod_abbreviation, reference
     reference_id = get_reference_id_from_curie_or_id(db, reference_curie)
     mod_id = get_mod_id_from_mod_abbreviation(db, mod_abbreviation)
     add_paper_to_mod_if_not_already(db, reference_curie, reference_id, mod_abbreviation, mod_id)
-    update_manual_indexing_workflow_tag(db, mod_id, reference_id, "ATP:0000275")
+    update_manual_indexing_workflow_tag(db, mod_abbreviation, reference_id, "ATP:0000275")
 
 
-def update_manual_indexing_workflow_tag(db: Session, mod_id, reference_id, index_wft):
-
+def update_manual_indexing_workflow_tag(db: Session, mod_abbreviation: str, reference_id, index_wft,
+                                        commit: bool = True):
+    """Move the reference's manual indexing status for the MOD to ``index_wft``, through the
+    transition table like any curator change (SCRUM-6845); a no-op when it already is.
+    ``commit=False`` flushes instead, for a caller that commits (create_tag)."""
     if index_wft is None:
         return
-    all_manual_indexing_wf_tags = get_workflow_tags_from_process("ATP:0000273")
-    wft = db.query(WorkflowTagModel).filter(
-        and_(
-            WorkflowTagModel.workflow_tag_id.in_(all_manual_indexing_wf_tags),
-            WorkflowTagModel.reference_id == reference_id,
-            WorkflowTagModel.mod_id == mod_id
-        )
-    ).one_or_none()
-    if wft is None:
-        wft_obj = WorkflowTagModel(reference_id=reference_id,
-                                   mod_id=mod_id,
-                                   workflow_tag_id=index_wft)
-        db.add(wft_obj)
-        db.commit()
-    elif wft.workflow_tag_id != index_wft:
-        wft.workflow_tag_id = index_wft
-        db.add(wft)
-        db.commit()
+    if get_current_workflow_status(db, str(reference_id), MANUAL_INDEXING_PROCESS_ATP, mod_abbreviation) == index_wft:
+        return
+    transition_to_workflow_status(db, str(reference_id), mod_abbreviation, index_wft, transition_type="manual",
+                                  commit=commit)
 
 
-def add_paper_to_mod_if_not_already(db: Session, reference_curie, reference_id, mod_abbreviation, mod_id):
+def add_no_genetic_data_workflow_tag(db: Session, tag: TopicEntityTagModel) -> None:
+    """SCRUM-6672: a professional biocurator's "no genetic data" verdict -- the "genetic data"
+    topic negated, on the curator source -- moves the paper's manual indexing status to
+    "won't manually index" with the curation tag "no genetic data".
+
+    Only curator verdicts count, never the pipeline's or an author's (FlyBase's decision), and
+    only for NO_GENETIC_DATA_WFT_MODS. It only ever adds: flipping or deleting the verdict later
+    leaves the workflow tag alone. A paper already at "won't manually index" only gets the
+    curation tag when it has none, so "retracted" or a curator's own choice is kept.
+
+    Non-fatal and flushes only, for a caller that owns the transaction: it runs in a savepoint,
+    so any failure -- a transition the MOD's table does not allow, or anything else -- is logged
+    and the verdict still saves."""
+    source = tag.tag_source
+    if (tag.topic != NO_GENETIC_DATA_TOPIC or tag.negated is not True or source is None
+            or source.source_evidence_assertion != CURATOR_VALIDATION_SOURCE_EVIDENCE_ASSERTION
+            or source.source_method != CURATOR_VALIDATION_SOURCE_METHOD
+            or source.secondary_data_provider is None):
+        return
+    mod_abbreviation = source.secondary_data_provider.abbreviation
+    if mod_abbreviation not in NO_GENETIC_DATA_WFT_MODS:
+        return
+    reference_id = str(tag.reference_id)
+    savepoint = db.begin_nested()
+    try:
+        current = db.query(WorkflowTagModel).filter(
+            WorkflowTagModel.reference_id == tag.reference_id,
+            WorkflowTagModel.mod_id == source.secondary_data_provider_id,
+            WorkflowTagModel.workflow_tag_id == WONT_MANUALLY_INDEX_ATP).one_or_none()
+        if current is not None:
+            if current.curation_tag is None:
+                current.curation_tag = NO_GENETIC_DATA_CURATION_TAG  # type: ignore
+                db.flush()
+        else:
+            # The savepoint only protects the caller while the transition flushes. A transition
+            # action that commits on its own would commit the caller's whole transaction (and
+            # release create_tag's SCRUM-6851 reference lock); FB's rows into ATP:0000343 have
+            # no actions, so check this before adding one.
+            transition_to_workflow_status(db, reference_id, mod_abbreviation, WONT_MANUALLY_INDEX_ATP,
+                                          transition_type="manual",
+                                          curation_tag=NO_GENETIC_DATA_CURATION_TAG, commit=False)
+        savepoint.commit()
+    except Exception as e:
+        # Any failure, not only a refused transition (HTTPException): the workflow tag is a
+        # convenience and must never cost the curator their verdict.
+        savepoint.rollback()
+        reason = e.detail if isinstance(e, HTTPException) else f"{type(e).__name__}: {e}"
+        logger.warning(f"SCRUM-6672: reference {reference_id} not set to {WONT_MANUALLY_INDEX_ATP} for "
+                       f"{mod_abbreviation} after a 'no genetic data' verdict: {reason}",
+                       exc_info=not isinstance(e, HTTPException))
+
+
+NO_GENETIC_DATA_CONFLICT_HAS_DATA = (
+    "Conflict: this paper has a curator 'has genetic data' topic tag ({topic}), so no 'no genetic data' "
+    "topic tag was added. Fix the topic tag, or check the workflow change.")
+NO_GENETIC_DATA_VERDICT_NOT_ADDED = (
+    "The workflow change was saved, but the 'no genetic data' topic tag could not be added. Please add it "
+    "in the topic tags, or report it (the server log has the details under SCRUM-7000).")
+NO_GENETIC_DATA_CONFLICT_STILL_NO_DATA = (
+    "Conflict: this paper still has a curator 'no genetic data' topic tag ({topic} negated), but its "
+    "manual indexing status is no longer 'won't manually index' with curation tag 'no genetic data'. "
+    "Fix the topic tag, or check the workflow change.")
+
+
+def no_genetic_data_workflow_state(db: Session, curie_or_reference_id: str,
+                                   mod_abbreviation: str) -> Optional[bool]:
+    """SCRUM-7000: whether the paper's manual indexing status for the MOD is "won't manually index"
+    with the curation tag "no genetic data". None when the MOD is not in NO_GENETIC_DATA_WFT_MODS
+    or the reference or MOD is unknown (the workflow call itself then reports that)."""
+    if mod_abbreviation not in NO_GENETIC_DATA_WFT_MODS:
+        return None
+    try:
+        reference_id = get_reference_id_from_curie_or_id(
+            db, normalize_reference_identifier(db, curie_or_reference_id))
+    except HTTPException:
+        return None
+    mod = db.query(ModModel).filter(ModModel.abbreviation == mod_abbreviation).one_or_none()
+    if mod is None:
+        return None
+    return db.query(WorkflowTagModel.reference_workflow_tag_id).filter(
+        WorkflowTagModel.reference_id == reference_id,
+        WorkflowTagModel.mod_id == mod.mod_id,
+        WorkflowTagModel.workflow_tag_id == WONT_MANUALLY_INDEX_ATP,
+        WorkflowTagModel.curation_tag == NO_GENETIC_DATA_CURATION_TAG).first() is not None
+
+
+def no_genetic_data_workflow_tag_target(db: Session, reference_workflow_tag_id: int) -> Optional[Tuple[str, str]]:
+    """SCRUM-7000: the (reference curie, MOD) of a workflow tag about to be PATCHed, when its MOD is
+    in NO_GENETIC_DATA_WFT_MODS; None otherwise, also for an unknown id (the PATCH reports the 404)."""
+    row = db.query(ReferenceModel.curie, ModModel.abbreviation).select_from(WorkflowTagModel).join(
+        ReferenceModel, WorkflowTagModel.reference_id == ReferenceModel.reference_id).join(
+        ModModel, WorkflowTagModel.mod_id == ModModel.mod_id).filter(
+        WorkflowTagModel.reference_workflow_tag_id == reference_workflow_tag_id,
+        ModModel.abbreviation.in_(NO_GENETIC_DATA_WFT_MODS)).one_or_none()
+    return (row.curie, row.abbreviation) if row else None
+
+
+def _curator_genetic_data_verdicts(db: Session, reference_id: int, mod_abbreviation: str):
+    """Every curator's topic-level "genetic data" verdict on the MOD's curator source."""
+    return db.query(TopicEntityTagModel).join(
+        TagSourceModel, TopicEntityTagModel.tag_source_id == TagSourceModel.tag_source_id).join(
+        ModModel, TagSourceModel.secondary_data_provider_id == ModModel.mod_id).filter(
+        TopicEntityTagModel.reference_id == reference_id,
+        func.upper(TopicEntityTagModel.topic) == NO_GENETIC_DATA_TOPIC,
+        TopicEntityTagModel.entity.is_(None),
+        TagSourceModel.source_evidence_assertion == CURATOR_VALIDATION_SOURCE_EVIDENCE_ASSERTION,
+        TagSourceModel.source_method == CURATOR_VALIDATION_SOURCE_METHOD,
+        ModModel.abbreviation == mod_abbreviation).all()
+
+
+def sync_no_genetic_data_verdict(db: Session, curie_or_reference_id: str, mod_abbreviation: str,
+                                 was_set: Optional[bool]) -> List[str]:
+    """SCRUM-7000, the reverse of SCRUM-6672: after a curator's workflow change, keep the curator
+    "no genetic data" verdict in step with the manual indexing status. ``was_set`` is
+    no_genetic_data_workflow_state before the change. Returns warnings for the curator.
+
+    - The change set "won't manually index" + curation tag "no genetic data": the current user's
+      "no genetic data" verdict is recorded (validate_topic), unless a curator already has one. A
+      curator "has genetic data" verdict is a conflict: nothing is added and a warning is returned,
+      so the curator can fix the verdict or the workflow change (FlyBase's choice).
+    - The change took the paper away from that state: the verdict is left alone (only ever adds,
+      like SCRUM-6672), with a warning when a curator "no genetic data" verdict exists.
+
+    Runs after the workflow change was committed and never fails it: an error is logged and
+    reported as a fixed warning, without the exception's text. The verdict's own SCRUM-6672
+    trigger finds the workflow tag already set, so the two never trigger each other."""
+    if was_set is None:
+        return []
+    now_set = no_genetic_data_workflow_state(db, curie_or_reference_id, mod_abbreviation)
+    if now_set is None or now_set == was_set:
+        return []
+    try:
+        reference_id = get_reference_id_from_curie_or_id(
+            db, normalize_reference_identifier(db, curie_or_reference_id))
+        verdicts = _curator_genetic_data_verdicts(db, reference_id, mod_abbreviation)
+        has_no_data = any(verdict.negated for verdict in verdicts)
+        if not now_set:
+            return [NO_GENETIC_DATA_CONFLICT_STILL_NO_DATA.format(topic=NO_GENETIC_DATA_TOPIC)] \
+                if has_no_data else []
+        if any(not verdict.negated for verdict in verdicts):
+            return [NO_GENETIC_DATA_CONFLICT_HAS_DATA.format(topic=NO_GENETIC_DATA_TOPIC)]
+        if not has_no_data:
+            reference_curie = db.query(ReferenceModel.curie).filter(
+                ReferenceModel.reference_id == reference_id).scalar()
+            validate_topic(db, reference_curie, NO_GENETIC_DATA_TOPIC, mod_abbreviation, negated=True)
+        return []
+    except Exception as e:
+        db.rollback()
+        reason = e.detail if isinstance(e, HTTPException) else f"{type(e).__name__}: {e}"
+        logger.warning(f"SCRUM-7000: 'no genetic data' topic tag not added for {curie_or_reference_id} "
+                       f"({mod_abbreviation}) after a workflow change: {reason}",
+                       exc_info=not isinstance(e, HTTPException))
+        # A fixed message: the exception's text can carry internals and stays in the log.
+        return [NO_GENETIC_DATA_VERDICT_NOT_ADDED]
+
+
+def add_paper_to_mod_if_not_already(db: Session, reference_curie, reference_id, mod_abbreviation, mod_id,
+                                    commit: bool = True):
+    """Put the reference in the MOD's corpus if it is not, and give it the 141 workflow tag.
+    ``commit=False`` flushes instead and leaves rolling back to the caller, which owns
+    the transaction (create_tag, SCRUM-6851)."""
     try:
         add_wft_141 = False
 
@@ -481,18 +749,10 @@ def add_paper_to_mod_if_not_already(db: Session, reference_curie, reference_id, 
             )
 
             if current_status is None:
-                """
-                transition_to_workflow_status(
-                    db,
-                    reference_curie,
-                    mod_abbreviation,
-                    "ATP:0000141",
-                )
-                """
-                new_wft = WorkflowTagModel(reference_id=reference_id,
-                                           mod_id=mod_id,
-                                           workflow_tag_id='ATP:0000141')
-                db.add(new_wft)
+                # file upload -> file needed, which every MOD's transition table has (SCRUM-6845);
+                # the commit, or flush, is this function's own, below
+                transition_to_workflow_status(db, str(reference_id), mod_abbreviation, FILE_NEEDED_ATP,
+                                              commit=False)
                 logger.info(
                     "Transitioned workflow status to ATP:0000141 "
                     "(reference=%s, mod=%s)",
@@ -500,10 +760,14 @@ def add_paper_to_mod_if_not_already(db: Session, reference_curie, reference_id, 
                     mod_abbreviation,
                 )
 
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
     except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        if commit:
+            db.rollback()
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"An error: '{e}' occurred when adding {reference_curie} into corpus/adding file needed tag")
 
 
@@ -567,6 +831,15 @@ def add_list_of_validating_tag_ids(topic_entity_tag_db_obj: TopicEntityTagModel,
     validating_tag: TopicEntityTagModel
     tag_data_dict["validating_tags"] = list({validating_tag.topic_entity_tag_id for validating_tag in
                                             topic_entity_tag_db_obj.validated_by})
+    # Whether any validating tag is curator-sourced (SCRUM-6620): the UI's
+    # Actions cell gates its validating-tags button on this, and used to
+    # answer it by scanning the full client-side tag list — capped at 8,000
+    # rows, so wrong on exactly the large-scale papers. Computed here where
+    # the validating tags are at hand.
+    tag_data_dict["has_curator_validating_tag"] = any(
+        validating_tag.tag_source is not None
+        and validating_tag.tag_source.validation_type == CURATOR_VALIDATION_TYPE
+        for validating_tag in topic_entity_tag_db_obj.validated_by)
 
 
 def show_tag(db: Session, topic_entity_tag_id: int):      # noqa: C901
@@ -599,7 +872,7 @@ def show_tag(db: Session, topic_entity_tag_id: int):      # noqa: C901
         if ml:
             topic_entity_tag_data["ml_model_version"] = ml.version_num
 
-    # --- Map users.id -> person.display_name where users.person_id is not null ---
+    # --- Map agent labels (person curies) -> the person's display_name ---
     user_ids: Set[str] = set()
 
     # top-level created_by / updated_by
@@ -625,9 +898,10 @@ def show_tag(db: Session, topic_entity_tag_id: int):      # noqa: C901
     # Build the map and apply it
     id_to_display = get_user_display_name_map(db, user_ids)
 
-    # Replace top-level created_by/updated_by
+    # Replace top-level created_by/updated_by, keeping the raw ids alongside (SCRUM-6852)
     for k in ("created_by", "updated_by"):
         uid = topic_entity_tag_data.get(k)
+        topic_entity_tag_data[f"{k}_user_id"] = uid
         if uid and uid in id_to_display:
             topic_entity_tag_data[k] = id_to_display[uid]
 
@@ -654,12 +928,23 @@ def patch_tag(db: Session, topic_entity_tag_id: int, patch_data: TopicEntityTagS
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"topic_entityTag with the topic_entity_tag_id {topic_entity_tag_id} "
                                    f"is not available")
+    apply_tag_patch(db, topic_entity_tag, patch_data)
+    db.commit()
+    revalidate_all_tags(curie_or_reference_id=str(topic_entity_tag.reference_id), db=db)
+    return {"message": "updated"}
+
+
+def apply_tag_patch(db: Session, topic_entity_tag: TopicEntityTagModel,
+                    patch_data: TopicEntityTagSchemaUpdate) -> None:
+    """Apply a PATCH to a tag in the current transaction: only the fields sent change,
+    an explicit null clears one. Flushes, never commits or revalidates (patch_tag and
+    the batch endpoint do that, SCRUM-4141)."""
     patch_data_dict = patch_data.model_dump(exclude_unset=True)
     # Audit fields on a PATCH must resolve to an EXISTING user. An identifier
     # that maps to no users row (e.g. the UI sending its Cognito token sub,
     # SCRUM-6459) is dropped so the audited-model before_update listener stamps
     # the authenticated user, instead of the raw value being stored and an
-    # orphan automation users row being minted by the auto-create path.
+    # orphan automation agent being minted.
     for audit_field in ("created_by", "updated_by"):
         if patch_data_dict.get(audit_field) is None:
             continue
@@ -667,16 +952,22 @@ def patch_tag(db: Session, topic_entity_tag_id: int, patch_data: TopicEntityTagS
         if resolved is None:
             logger.warning(
                 f"patch_tag: dropping {audit_field}={patch_data_dict[audit_field]!r} on tag "
-                f"{topic_entity_tag_id}: does not resolve to an existing user")
+                f"{topic_entity_tag.topic_entity_tag_id}: does not resolve to an existing user")
             del patch_data_dict[audit_field]
         else:
             patch_data_dict[audit_field] = resolved
     add_audited_object_users_if_not_exist(db, patch_data_dict)
+    verdict_before = (topic_entity_tag.topic, topic_entity_tag.negated, topic_entity_tag.tag_source_id)
     for key, value in patch_data_dict.items():
         setattr(topic_entity_tag, key, value)
-    db.commit()
-    revalidate_all_tags(curie_or_reference_id=str(topic_entity_tag.reference_id), db=db)
-    return {"message": "updated"}
+    db.flush()
+    # SCRUM-6672: a patch can turn a curator tag into a "no genetic data" verdict. Only a real
+    # change counts: an edit form re-sending negated=True with a new note must not move the
+    # paper back to "won't manually index" after someone moved it elsewhere.
+    verdict_after = (topic_entity_tag.topic, topic_entity_tag.negated, topic_entity_tag.tag_source_id)
+    if verdict_after != verdict_before and topic_entity_tag.topic == NO_GENETIC_DATA_TOPIC:
+        db.refresh(topic_entity_tag, ['tag_source'])
+        add_no_genetic_data_workflow_tag(db, topic_entity_tag)
 
 
 def destroy_tag(db: Session, topic_entity_tag_id: int, mod_access: ModAccess):
@@ -707,10 +998,125 @@ def destroy_tag(db: Session, topic_entity_tag_id: int, mod_access: ModAccess):
                             detail=f"You do not have permission to delete topic_entity_tag with the topic_entity_tag_id {topic_entity_tag_id} created by {created_by_mod}")
 
     reference_id = topic_entity_tag.reference_id
-    db.delete(topic_entity_tag)
+    delete_tag_row(db, topic_entity_tag)
     db.commit()
-    revalidate_all_tags(curie_or_reference_id=str(reference_id), delete_all_first=False,
-                        validation_values_only=False, db=db)
+    # A single-reference revalidation always deletes and rebuilds all of that
+    # reference's edges in one transaction (see run_revalidation), so there is no
+    # cheaper per-tag path to ask for here (SCRUM-6472).
+    revalidate_all_tags(curie_or_reference_id=str(reference_id), db=db)
+
+
+def delete_tag_row(db: Session, topic_entity_tag: TopicEntityTagModel) -> None:
+    """Delete a tag in the current transaction; flushes, never commits or revalidates."""
+    db.delete(topic_entity_tag)
+    db.flush()
+
+
+# SCRUM-4141: the most changes one batch may carry. Sized from the ACKnowledge data: the
+# largest legitimate save is about 3,000 changes. There is no pagination: pages would each
+# commit on their own and break the batch's all-or-nothing.
+MAX_TAG_BATCH_CHANGES = 5000
+
+
+class _BatchChangeError(Exception):
+    def __init__(self, kind: str, index: int, error: HTTPException):
+        super().__init__(error.detail)
+        self.kind, self.index, self.error = kind, index, error
+
+
+def _batch_tag(db: Session, tag_id: int, reference_id: int) -> TopicEntityTagModel:
+    tag = db.get(TopicEntityTagModel, tag_id)
+    if tag is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"topic_entity_tag {tag_id} is not available")
+    if tag.reference_id != reference_id:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail=f"topic_entity_tag {tag_id} belongs to another reference")
+    return tag
+
+
+def _create_batch_agents(db: Session, request: TopicEntityTagBatchRequest) -> None:
+    """Check, before the batch starts, that the created_by / updated_by its creates name are
+    existing agents: one that names no agent is a 422 for that create, and none is created
+    (PR #1417 review). Labels named only by updates are left to apply_tag_patch, which drops
+    unknown ones (SCRUM-6459)."""
+    for index, new_tag in enumerate(request.create):
+        try:
+            labels = {field: map_to_user_id(getattr(new_tag, field), db)
+                      for field in ("created_by", "updated_by") if getattr(new_tag, field)}
+            add_audited_object_users_if_not_exist(db, labels)
+        except HTTPException as error:
+            raise HTTPException(status_code=error.status_code,
+                                detail={"message": f"create {index}: {error.detail}",
+                                        "change": {"kind": "create", "index": index}, "error": error.detail})
+
+
+def apply_tag_batch(db: Session, request: TopicEntityTagBatchRequest) -> TopicEntityTagBatchResponse:
+    """Apply creates, updates and deletes of one reference's tags in one transaction
+    (SCRUM-4141): all of them or none.
+
+    Deletes run first, then updates, then creates, so each create is checked for
+    duplicates against the tags as the deletes and updates leave them (a value moved
+    off one tag can be put on a new one in the same batch). The agents the creates name
+    are made before any change (_create_batch_agents). A create is never absorbed into an existing tag: where POST would append its
+    note to an equal tag, the batch fails with 409. Creates make the same companion entity
+    tag a single create makes. The reference is revalidated once, after every change.
+    Any error rolls the whole batch back and is raised with the change that caused it.
+    """
+    total = len(request.create) + len(request.update) + len(request.delete)
+    if total > MAX_TAG_BATCH_CHANGES:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail={"message": f"{total} changes in one batch; the limit is "
+                                               f"{MAX_TAG_BATCH_CHANGES}", "change": None, "error": None})
+    reference_id = get_reference_id_from_curie_or_id(db, request.reference_curie)
+    if total == 0:
+        return TopicEntityTagBatchResponse(reference_curie=request.reference_curie, created=[], updated=0,
+                                           deleted=0)
+    _create_batch_agents(db, request)
+    try:
+        lock_reference_tags(db, reference_id)
+        for index, tag_id in enumerate(request.delete):
+            try:
+                delete_tag_row(db, _batch_tag(db, tag_id, reference_id))
+            except HTTPException as error:
+                raise _BatchChangeError("delete", index, error)
+        for index, update in enumerate(request.update):
+            try:
+                apply_tag_patch(db, _batch_tag(db, update.topic_entity_tag_id, reference_id), update.changes)
+            except HTTPException as error:
+                raise _BatchChangeError("update", index, error)
+        created = []
+        for index, new_tag in enumerate(request.create):
+            try:
+                if get_reference_id_from_curie_or_id(db, new_tag.reference_curie) != reference_id:
+                    raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                        detail=f"reference_curie {new_tag.reference_curie} is not the "
+                                               f"batch's reference {request.reference_curie}")
+                tag_id, was_upsert = create_tag(db, new_tag, validate_on_insert=False, commit=False,
+                                                add_companion=True)
+                if was_upsert:
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                        detail={"reason": "duplicate", "existing_tag_id": tag_id,
+                                                "message": "The tag already exists except for its note; "
+                                                           "change the note with an update"})
+                created.append(tag_id)
+            except HTTPException as error:
+                raise _BatchChangeError("create", index, error)
+        revalidate_all_tags(curie_or_reference_id=str(reference_id), db=db, commit=False)
+        db.commit()
+    except _BatchChangeError as failed:
+        db.rollback()
+        detail = failed.error.detail
+        message = detail.get("message") if isinstance(detail, dict) else detail
+        raise HTTPException(status_code=failed.error.status_code,
+                            detail={"message": f"{failed.kind} {failed.index}: {message}",
+                                    "change": {"kind": failed.kind, "index": failed.index},
+                                    "error": detail})
+    except Exception:
+        db.rollback()
+        raise
+    return TopicEntityTagBatchResponse(reference_curie=request.reference_curie, created=created,
+                                       updated=len(request.update), deleted=len(request.delete))
 
 
 # SCRUM-6474: ATP:0000002 "topic tag", and ATP:0000001 above it, are containers rather
@@ -1137,21 +1543,36 @@ def validate_tags(db: Session, new_tag_obj: TopicEntityTagModel, validate_new_ta
 
 
 def set_validation_values_to_tag(tag: TopicEntityTagModel):
+    # Both values first: each walk lazy-loads `validated_by` and can autoflush, and the
+    # skip flag is cleared by the first flush that writes the tag (SCRUM-6470), so it
+    # must be set only once nothing else can flush before both columns are assigned.
+    curator_value = calculate_validation_value_for_tag(tag, ATP_ID_SOURCE_CURATOR)
+    author_value = calculate_validation_value_for_tag(tag, ATP_ID_SOURCE_AUTHOR)
     disable_set_updated_by_onupdate(tag)
     disable_set_date_updated_onupdate(tag)
-    tag.validation_by_professional_biocurator = calculate_validation_value_for_tag(tag, ATP_ID_SOURCE_CURATOR)
-    tag.validation_by_author = calculate_validation_value_for_tag(tag, ATP_ID_SOURCE_AUTHOR)
+    tag.validation_by_professional_biocurator = curator_value
+    tag.validation_by_author = author_value
 
 
 def revalidate_all_tags(email: str = None, delete_all_first: bool = False, curie_or_reference_id: str = None,
-                        validation_values_only: bool = False, db: Optional[Session] = None):
+                        validation_values_only: bool = False, db: Optional[Session] = None,
+                        commit: bool = True):
     """Rebuild validation edges and/or recompute rollup values.
 
     ``db``: pass the caller's session when this runs inside a request -- patch_tag,
     destroy_tag, validate_topic and the reference merge all call it synchronously. Omit it
     for the background sweep, which the router runs inside a forked Process: a forked child
     must never reuse the parent's pooled connections, so that path gets a private engine.
+
+    ``delete_all_first`` only matters for the full sweep. With ``curie_or_reference_id``
+    the reference's edges are always deleted and rebuilt in one transaction (SCRUM-6472).
+
+    ``commit=False`` (single reference on the caller's ``db`` only) flushes instead of
+    committing, so a caller that owns the transaction commits once, after its own
+    remaining steps (validate_topic, SCRUM-6851 review).
     """
+    if not commit and (db is None or not curie_or_reference_id):
+        raise ValueError("commit=False needs the caller's session and a single reference")
     # SCRUM-6474: report a crash rather than going silent. The `if email:` block below sits
     # after the call, so an exception used to skip it entirely -- in the forked-process
     # sweep the child simply died and the requesting SuperAdmin got nothing, which is
@@ -1161,7 +1582,7 @@ def revalidate_all_tags(email: str = None, delete_all_first: bool = False, curie
     outcome = "failed"
     try:
         outcome = _run_revalidation_session(db, delete_all_first, curie_or_reference_id,
-                                            validation_values_only)
+                                            validation_values_only, commit)
     except Exception:
         _send_revalidation_email(email, curie_or_reference_id, outcome)
         raise
@@ -1188,11 +1609,11 @@ def _send_revalidation_email(email: Optional[str], curie_or_reference_id: Option
 
 def _run_revalidation_session(db: Optional[Session], delete_all_first: bool,
                               curie_or_reference_id: Optional[str],
-                              validation_values_only: bool) -> str:
+                              validation_values_only: bool, commit: bool = True) -> str:
     """Pick the session to run under, and guarantee the private engine is disposed."""
     if db is not None:
         return run_revalidation(db, delete_all_first, curie_or_reference_id,
-                                validation_values_only)
+                                validation_values_only, commit)
     else:
         # SCRUM-6475: this engine (and its pool) used to leak on every single call --
         # db.close() only returns the connection to the pool, it does not dispose the pool.
@@ -1225,7 +1646,7 @@ def resolve_revalidation_reference_id(db: Session, curie_or_reference_id: str):
 
 
 def run_revalidation(db: Session, delete_all_first: bool, curie_or_reference_id: Optional[str],
-                     validation_values_only: bool):      # noqa: C901
+                     validation_values_only: bool, commit: bool = True):      # noqa: C901
     """Body of revalidate_all_tags, split out so the session/engine lifecycle above is
     guaranteed by a single try/finally regardless of how this returns or raises."""
     single_reference = bool(curie_or_reference_id)
@@ -1262,8 +1683,7 @@ def run_revalidation(db: Session, delete_all_first: bool, curie_or_reference_id:
             # would poison that pooled connection for good.
             # Full sweeps are deliberately NOT excluded by this lock -- a sweep runs for
             # hours and must not block curation.
-            db.execute(select(func.pg_advisory_xact_lock(
-                TET_REVALIDATION_LOCK_NAMESPACE, reference_id)))
+            lock_reference_tags(db, reference_id)
             all_tag_ids_for_reference = [res[0] for res in db.query(
                 TopicEntityTagModel.topic_entity_tag_id).filter(
                     TopicEntityTagModel.reference_id == reference_id).all()]
@@ -1301,7 +1721,11 @@ def run_revalidation(db: Session, delete_all_first: bool, curie_or_reference_id:
             rebuild_validation_edges(db, query_tags, delete_all_first, single_reference)
 
         recompute_validation_values(db, query_tags, single_reference)
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            # single reference only (revalidate_all_tags): no batch commits ran above
+            db.flush()
         return "completed"
     finally:
         if sweep_lock_held:
@@ -1425,6 +1849,148 @@ def filter_tet_data_by_column(query, column_name, values):
     return query
 
 
+def _column_filter_422(column_name, why):
+    raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"Invalid filter for column '{column_name}': {why}")
+
+
+def _column_filter_condition(column, spec, column_name):
+    """One column's filter condition for apply_column_filters (SCRUM-6618).
+
+    ``spec`` is one of:
+      {"values": [...]}       -- exact-match set; a null in the list matches
+                                 rows where the column IS NULL (the grid's
+                                 "None" choice)
+      {"contains": "text"}    -- case-insensitive substring (grid text filter)
+      {"range": [min, max]}   -- inclusive bounds, either end nullable
+                                 (confidence_score)
+    A bare list is accepted as shorthand for {"values": [...]}.
+    Malformed specs are 422s, never 500s (review hardening).
+    """
+    if isinstance(spec, list):
+        spec = {"values": spec}
+    if not isinstance(spec, dict):
+        _column_filter_422(column_name, "spec must be an object or a list of values")
+    if "values" in spec:
+        values = spec["values"] or []
+        if not isinstance(values, list):
+            # a bare string would otherwise be iterated char-by-char into
+            # IN ('a','b','c') and silently match nothing
+            _column_filter_422(column_name, "values must be a list")
+        non_null = [v for v in values if v is not None]
+        conditions = []
+        if non_null:
+            conditions.append(column.in_(non_null))
+        if len(non_null) != len(values):
+            conditions.append(column.is_(None))
+        if not conditions:
+            return None
+        return or_(*conditions)
+    if "contains" in spec:
+        text_value = spec["contains"]
+        if not isinstance(text_value, str):
+            _column_filter_422(column_name, "contains must be a string")
+        # Escape LIKE wildcards so a literal % or _ in the search text matches
+        # itself instead of acting as a pattern.
+        escaped = (text_value.replace("\\", "\\\\")
+                   .replace("%", "\\%")
+                   .replace("_", "\\_"))
+        return cast(column, String).ilike(f"%{escaped}%", escape="\\")
+    if "range" in spec:
+        bounds = spec["range"]
+        if not isinstance(bounds, (list, tuple)) or len(bounds) > 2:
+            _column_filter_422(column_name, "range must be a [min, max] list")
+        low, high = (list(bounds) + [None, None])[:2]
+        for bound in (low, high):
+            if bound is not None and not isinstance(bound, (int, float)):
+                _column_filter_422(column_name, "range bounds must be numbers or null")
+        conditions = []
+        if low is not None:
+            conditions.append(column >= low)
+        if high is not None:
+            conditions.append(column <= high)
+        return and_(*conditions) if conditions else None
+    _column_filter_422(column_name, "expected one of: values, contains, range")
+
+
+def build_entity_counts_by_mod_query(reference_id):
+    """Distinct-entity counts per (owning MOD, entity type) for one reference
+    (SCRUM-6620). Standalone Query (no session) so tests can compile it;
+    callers attach a session with .with_session(db). Topic-only tags (no
+    entity) and tags without an entity type are skipped, matching the Biblio
+    EntityCountsByMod panel this replaces, which used to aggregate client-side
+    over the 8,000-row capped fetch and undercounted large-scale papers.
+    """
+    return OrmQuery([
+        ModModel.abbreviation.label("mod_abbreviation"),
+        TopicEntityTagModel.entity_type.label("entity_type"),
+        func.count(func.distinct(TopicEntityTagModel.entity)).label("entity_count"),
+    ]).select_from(TopicEntityTagModel).join(
+        TagSourceModel, TopicEntityTagModel.tag_source_id == TagSourceModel.tag_source_id
+    ).join(
+        ModModel, TagSourceModel.secondary_data_provider_id == ModModel.mod_id
+    ).filter(
+        TopicEntityTagModel.reference_id == reference_id,
+        TopicEntityTagModel.entity.isnot(None),
+        TopicEntityTagModel.entity_type.isnot(None),
+    ).group_by(ModModel.abbreviation, TopicEntityTagModel.entity_type)
+
+
+def get_entity_counts_by_mod(db: Session, curie_or_reference_id):
+    reference_id = get_reference_id_from_curie_or_id(db, curie_or_reference_id)
+    rows = build_entity_counts_by_mod_query(reference_id).with_session(db).all()
+    entity_type_curies = list({row.entity_type for row in rows})
+    curie_to_name = get_map_ateam_curies_to_names("atpterm", entity_type_curies) if rows else {}
+    return [{
+        "mod_abbreviation": row.mod_abbreviation,
+        "entity_type": row.entity_type,
+        "entity_type_name": curie_to_name.get(row.entity_type, row.entity_type),
+        "entity_count": row.entity_count,
+    } for row in rows]
+
+
+def apply_column_filters(query, column_filters: Dict[str, Any]):
+    """Multi-column filtering for the TET table's server-side (infinite) row
+    model (SCRUM-6618). ``column_filters`` maps a column to a filter spec (see
+    _column_filter_condition); specs are ANDed across columns.
+
+    Addressable columns: any TopicEntityTagModel column by name;
+    ``tag_source.<col>`` for TagSourceModel columns; ``secondary_data_provider``
+    for the source's Mod abbreviation. The source-table conditions use
+    relationship EXISTS (.has()) rather than joins, so they compose with the
+    sort path in show_all_reference_tags, which joins TagSourceModel itself for
+    source-column sorts.
+    """
+    for column_name, spec in (column_filters or {}).items():
+        if column_name == "secondary_data_provider":
+            condition = _column_filter_condition(ModModel.abbreviation, spec, column_name)
+            if condition is not None:
+                query = query.filter(TopicEntityTagModel.tag_source.has(
+                    TagSourceModel.secondary_data_provider.has(condition)))
+            continue
+        if column_name.startswith("tag_source."):
+            attr = column_name.split(".", 1)[1]
+            # Only column attributes are addressable: a bare getattr would
+            # also resolve relationships/methods (e.g. reference, metadata)
+            # and 500 downstream instead of 422ing here (review hardening).
+            # Mapper keys, not table column names: topic_entity_tag_id is
+            # column id, and created_by is the agent label.
+            if attr not in TagSourceModel.__mapper__.column_attrs:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                    detail=f"Unknown tag_source column '{attr}'")
+            condition = _column_filter_condition(getattr(TagSourceModel, attr), spec, column_name)
+            if condition is not None:
+                query = query.filter(TopicEntityTagModel.tag_source.has(condition))
+            continue
+        if column_name not in TopicEntityTagModel.__mapper__.column_attrs:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                detail=f"Unknown topic_entity_tag column '{column_name}'")
+        condition = _column_filter_condition(getattr(TopicEntityTagModel, column_name), spec, column_name)
+        if condition is not None:
+            query = query.filter(condition)
+    return query
+
+
 def check_for_duplicate_tags(db: Session, topic_entity_tag_data: dict, source: TagSourceModel,
                              reference_id: int, force_insertion: bool = False):
     """
@@ -1486,16 +2052,22 @@ def check_for_duplicate_tags(db: Session, topic_entity_tag_data: dict, source: T
                 existing_tag.note = new_note
                 existing_tag.updated_by = created_by_user
                 db.add(existing_tag)
-                db.commit()
+                # Flushed, not committed: create_tag commits (SCRUM-6851). The audit
+                # listener runs on flush and stamps date_updated; reload it from the row,
+                # as the commit's expiry used to, so the comparison below sees the stored
+                # (naive) value rather than the listener's timezone-aware one.
+                db.flush()
+                db.refresh(existing_tag, ['date_updated'])
                 if date_updated and date_parser.parse(date_updated) > existing_tag.date_updated:
                     existing_tag.date_updated = date_updated
                 else:
                     existing_tag.date_updated = existing_date_updated
-                db.commit()
+                db.flush()
                 return existing_tag.topic_entity_tag_id
             except (IntegrityError, HTTPException) as e:
-                db.rollback()
-                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                # No rollback here: the transaction is the caller's (create_tag rolls
+                # back when it owns it; a commit=False caller decides for itself).
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                     detail=f"invalid request: {e}")
 
     if source.source_method == "abc_literature_system" and source.validation_type == "professional_biocurator":
@@ -1564,7 +2136,9 @@ def _orm_column_keys(model) -> List[str]:
     """
     keys = _orm_column_keys_cache.get(model)
     if keys is None:
-        keys = [attr.key for attr in sa_inspect(model).mapper.column_attrs]
+        # deferred columns (the LinkML audit columns) are not part of the output and
+        # would each cost a query per object
+        keys = [attr.key for attr in sa_inspect(model).mapper.column_attrs if not attr.deferred]
         _orm_column_keys_cache[model] = keys
     return keys
 
@@ -1604,9 +2178,11 @@ def _serialize_reference_tag_rows(db: Session, rows: List[TopicEntityTagModel], 
         source = tet.tag_source
         source_data = _project_orm_columns(source, source_column_keys) if source else None
         tet_data["tag_source"] = source_data
-        # Replace top-level created_by/updated_by if we have a display name
+        # Replace top-level created_by/updated_by if we have a display name, keeping
+        # the raw ids alongside (SCRUM-6852)
         for k in ("created_by", "updated_by"):
             uid = tet_data.get(k)
+            tet_data[f"{k}_user_id"] = uid
             if uid and uid in id_to_display_name:
                 tet_data[k] = id_to_display_name[uid]
         # Nested source object: replace created_by/updated_by if present
@@ -1661,7 +2237,7 @@ def _resolve_reference_ids_for_batch(db: Session, curies_or_reference_ids: List[
     return ident_to_ref_id
 
 
-def show_all_reference_tags(db: Session, curie_or_reference_id, page: int = 1, page_size: int = None, count_only: bool = False, sort_by: str = None, desc_sort: bool = False, column_only: str = None, column_filter: str = None, column_values: str = None, curie_to_name: dict = None):      # noqa: C901
+def show_all_reference_tags(db: Session, curie_or_reference_id, page: int = 1, page_size: int = None, count_only: bool = False, sort_by: str = None, desc_sort: bool = False, column_only: str = None, column_filter: str = None, column_values: str = None, curie_to_name: dict = None, column_filters: dict = None):      # noqa: C901
 
     if page < 1:
         page = 1
@@ -1692,12 +2268,17 @@ def show_all_reference_tags(db: Session, curie_or_reference_id, page: int = 1, p
     query = db.query(TopicEntityTagModel).options(
         joinedload(TopicEntityTagModel.tag_source),
         joinedload(TopicEntityTagModel.ml_model),
-        selectinload(TopicEntityTagModel.validated_by)).filter(
+        selectinload(TopicEntityTagModel.validated_by).joinedload(TopicEntityTagModel.tag_source)).filter(
         TopicEntityTagModel.reference_id == reference_id)
 
     if column_filter and column_values:
         column_value_list = column_values.split(',')
         query = filter_tet_data_by_column(query, column_filter, column_value_list)
+
+    # Multi-column grid filters (SCRUM-6618) -- applied before count_only so the
+    # infinite row model's lastRow reflects the filtered set.
+    if column_filters:
+        query = apply_column_filters(query, column_filters)
 
     if count_only:
         return query.count()
@@ -1713,9 +2294,16 @@ def show_all_reference_tags(db: Session, curie_or_reference_id, page: int = 1, p
                 # order_expression = case([(column.is_(None), 1 if desc_sort else 0)], else_=0 if desc_sort else 1)
                 sorted_column_values = get_sorted_column_values(reference_id, db,
                                                                 sort_by, desc_sort)
-                curie_ordering = case({curie: index for index, curie in enumerate(sorted_column_values)},
-                                      value=getattr(TopicEntityTagModel, sort_by))
-                query = query.order_by(order_expression, curie_ordering, TopicEntityTagModel.topic_entity_tag_id)
+                if sorted_column_values:
+                    curie_ordering = case({curie: index for index, curie in enumerate(sorted_column_values)},
+                                          value=getattr(TopicEntityTagModel, sort_by))
+                    query = query.order_by(order_expression, curie_ordering,
+                                           TopicEntityTagModel.topic_entity_tag_id)
+                else:
+                    # No values to order by (e.g. topic-only tags sorted by entity type,
+                    # or no names came back): an empty mapping renders "CASE <col> END"
+                    # with no WHEN branch, which is invalid SQL (SCRUM-6631).
+                    query = query.order_by(order_expression, TopicEntityTagModel.topic_entity_tag_id)
             else:
                 # check if the column exists in TopicEntityTagModel
                 if hasattr(TopicEntityTagModel, sort_by):
@@ -1822,6 +2410,10 @@ def _apply_batch_tag_filters(query, filters: Optional[Dict[str, Any]]):  # noqa:
     if data_novelty:
         positive_conditions.append(_ci_in(TopicEntityTagModel.data_novelty, data_novelty))
 
+    data_context = filters.get("data_context")
+    if data_context:
+        positive_conditions.append(_ci_in(TopicEntityTagModel.data_context, data_context))
+
     source_methods = filters.get("source_methods")
     if source_methods:
         positive_conditions.append(TopicEntityTagModel.tag_source.has(
@@ -1868,6 +2460,16 @@ def _apply_batch_tag_filters(query, filters: Optional[Dict[str, Any]]):  # noqa:
         query = query.filter(or_(
             TopicEntityTagModel.confidence_level.is_(None),
             func.upper(TopicEntityTagModel.confidence_level).notin_(upper_values)
+        ))
+
+    negated_data_context = filters.get("negated_data_context")
+    if negated_data_context:
+        # Drop tags whose data context is excluded, but keep tags with none set
+        # (the search's exclusion only matches tags that carry the value).
+        upper_values = [str(v).upper() for v in negated_data_context if v is not None]
+        query = query.filter(or_(
+            TopicEntityTagModel.data_context.is_(None),
+            func.upper(TopicEntityTagModel.data_context).notin_(upper_values)
         ))
 
     negated_source_methods = filters.get("negated_source_methods")
@@ -2321,7 +2923,7 @@ def show_all_reference_tags_for_references(db: Session, curies_or_reference_ids:
     query = db.query(TopicEntityTagModel).options(
         joinedload(TopicEntityTagModel.tag_source),
         joinedload(TopicEntityTagModel.ml_model),
-        selectinload(TopicEntityTagModel.validated_by)).filter(
+        selectinload(TopicEntityTagModel.validated_by).joinedload(TopicEntityTagModel.tag_source)).filter(
         TopicEntityTagModel.reference_id.in_(ref_ids))
     # Restrict to the tags the initial search asked for (topic/confidence/source/
     # data-novelty/score). This is what keeps the grid load small and fast.
@@ -2425,7 +3027,7 @@ def _recompute_validation_cell(db: Session, reference_id: int, topic: str) -> Di
     rows = db.query(TopicEntityTagModel).options(
         joinedload(TopicEntityTagModel.tag_source),
         joinedload(TopicEntityTagModel.ml_model),
-        selectinload(TopicEntityTagModel.validated_by)).filter(
+        selectinload(TopicEntityTagModel.validated_by).joinedload(TopicEntityTagModel.tag_source)).filter(
         TopicEntityTagModel.reference_id == reference_id).all()
     curie_to_name = build_curie_to_name_map(db, rows)
     serialized_tags = _serialize_reference_tag_rows(db, rows, curie_to_name)
@@ -2436,81 +3038,214 @@ def _recompute_validation_cell(db: Session, reference_id: int, topic: str) -> Di
     return {"topic": topic_upper, "validation": validation, "filter_flags": filter_flags}
 
 
+# The fields of a curator's topic verdict that a re-validation may change. The rest of
+# the row (reference, topic, source, creator) is what identifies the verdict.
+CURATOR_VERDICT_FIELDS = ("negated", "note", "species", "display_tag", "data_novelty", "data_context")
+
+
 def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviation: str,
                    negated: bool = False, note: Optional[str] = None,
-                   species: Optional[str] = None) -> Dict[str, Any]:
+                   species: Optional[str] = None, created_by: Optional[str] = None,
+                   date_created: Optional[datetime] = None,
+                   date_updated: Optional[datetime] = None) -> Dict[str, Any]:
     """Write path for the grid's Validation column (SCRUM-6242 increment 5).
+
+    ``created_by`` names whose verdict this is (an agent label, already resolved by
+    the caller); by default the current user. The editor recorded in updated_by is
+    always the current user, which the router sets from the request (SCRUM-6853).
+    ``date_created`` applies when the verdict is created; ``date_updated`` when it
+    is created or changed. An "unchanged" resend writes nothing, dates included.
 
     Given just the cell the curator acted on -- {reference, topic, negated, note,
     species} plus their MOD -- resolve the curator source server-side, record the
-    curator's topic-level validation, and return the recomputed single cell.
+    curator's topic-level verdict, and return the recomputed single cell.
 
-    REPLACE-PRIOR semantics: a curator holds at most one validation per
-    (reference, topic). Any existing topic-level validation by this curator on the
-    curator source is deleted before the new one is inserted, so re-validating
-    REPLACES the prior assertion (flip Yes<->No, or update note/species) rather
-    than creating a second, contradictory tag. The abc curator source is
-    'professional_biocurator', which is exactly what the opposite-negation guard
-    (check_for_duplicate_tags Branch 3) fires for -- deleting the curator's prior
-    tag first means the new insert never trips that guard, so a flipped vote
-    never 409s.
+    A curator holds at most one verdict per (reference, topic) on the curator source.
+    When they already have one it is UPDATED IN PLACE and keeps its
+    topic_entity_tag_id (SCRUM-6852), so an id stored by another system keeps
+    resolving: a flip Yes<->No or a new note/species is an edit of that row, recorded
+    as such in its version history. Sending the same values again changes nothing
+    and reports "unchanged", which makes a resend after a timeout safe. Any further
+    verdicts left over from before (the old delete-and-insert could leave more than
+    one) are deleted, and the oldest is kept. Only when there is none is a tag
+    created, through create_tag. Either way the paper is put in the MOD corpus if it
+    is not there. The verdict is found by the topic as stored, so an SGD verdict whose
+    topic was moved into display_tag is found too. A note-only edit skips the
+    reference's revalidation, since the note takes no part in validation.
 
-    The new tag is created through the normal create_tag path (force_insertion
-    bypasses the different-creator guard; add-paper-to-MOD and indexing-workflow
-    side effects still run). The prior delete is only FLUSHED, not committed, so
-    create_tag's own commit covers the delete AND the insert atomically: if
-    create_tag raises (422 invalid topic, 404 source, a 409, ...) the delete is
-    never committed and rolls back with the request, so the curator never ends up
-    with their prior validation gone and no replacement. create_tag runs with
-    validate_on_insert=False because the single revalidate_all_tags below rebuilds
-    the whole reference's validation relationships/values once -- covering both the
-    new tag and any tags affected by the delete -- exactly as patch_tag/destroy_tag
-    do."""
+    All of it, and the single revalidation of the reference, is one transaction
+    (SCRUM-6851): an error means nothing changed.
+
+    Returns the recomputed cell ({topic, validation, filter_flags}) plus
+    topic_entity_tag_id, outcome ("created", "updated" or "unchanged"), replaced
+    (an earlier verdict existed; kept for existing clients), deleted_tag_ids (the
+    leftover verdicts removed) and tag, the values stored, with the raw
+    creator/updater ids and their display names. The response is built before the
+    commit, so an error anywhere means nothing changed."""
     source = get_or_create_abc_source(db, mod_abbreviation)
     reference_id = get_reference_id_from_curie_or_id(db, reference_curie)
-    current_user = get_default_user_value()
-    topic_upper = str(topic or "").upper()
+    # The values the verdict is stored with, derived exactly as create_tag derives
+    # them. For SGD that can rewrite the topic: a topic that is also a display tag is
+    # stored as display_tag, under the entity type or the root topic.
+    wanted: Dict[str, Any] = {
+        "topic": topic, "entity": None, "entity_type": None, "display_tag": None,
+        "species": species, "negated": negated, "note": note,
+        "data_novelty": CURATOR_VALIDATION_DATA_NOVELTY,
+        "data_context": CURATOR_VALIDATION_DATA_CONTEXT,
+    }
+    set_provider_derived_fields(db, wanted, source)
 
-    prior = db.query(TopicEntityTagModel).filter(
-        TopicEntityTagModel.reference_id == reference_id,
-        func.upper(TopicEntityTagModel.topic) == topic_upper,
-        TopicEntityTagModel.entity.is_(None),
-        TopicEntityTagModel.tag_source_id == source.tag_source_id,
-        TopicEntityTagModel.created_by == current_user,
-    ).all()
-    replaced = bool(prior)
-    for old_tag in prior:
-        db.delete(old_tag)
-    if prior:
-        # Flush (NOT commit) so the delete is visible within this transaction --
-        # create_tag's check_for_duplicate_tags then won't see the prior row --
-        # while staying uncommitted until create_tag's own commit, making
-        # delete+insert atomic. If create_tag raises, the delete is rolled back
-        # with it (create_tag's except, or the request session's rollback on
-        # close), so a failed re-validation never destroys the prior one.
+    try:
+        # SCRUM-6851: lock the reference before the earlier verdict is read or changed.
+        # create_tag takes the same lock; taken only there, this transaction could
+        # already hold a tag row lock while waiting for it, and deadlock with a PATCH
+        # or DELETE on the same paper whose revalidation holds the lock and updates
+        # that row. It also serialises two validations of the same cell, so a resend
+        # finds the first one's verdict instead of racing it.
+        lock_reference_tags(db, reference_id)
+        owner = created_by or get_default_user_value()
+        prior = _curator_verdicts(db, reference_id, source.tag_source_id, topic, wanted, owner)
+
+        deleted_tag_ids = [extra.topic_entity_tag_id for extra in prior[1:]]
+        if prior:
+            verdict = prior[0]
+            changed_fields = _update_curator_verdict(db, prior, wanted)
+            if changed_fields and date_updated is not None:
+                verdict.date_updated = date_updated
+            outcome = "updated" if changed_fields else "unchanged"
+            tag_id = verdict.topic_entity_tag_id
+            # SCRUM-6672: flipping an existing verdict to "no genetic data" keeps its row,
+            # so create_tag (which adds the workflow tag for a new one) is not reached.
+            if "negated" in changed_fields:
+                db.flush()
+                add_no_genetic_data_workflow_tag(db, verdict)
+            # Re-validating used to go through create_tag every time, which also put
+            # the paper (back) in the MOD's corpus; keep doing that for a verdict on a
+            # paper that has since left the corpus. A no-op when it is in the corpus.
+            mod_abbreviation_of_source = source.secondary_data_provider.abbreviation
+            add_paper_to_mod_if_not_already(
+                db, reference_curie, reference_id, mod_abbreviation_of_source,
+                get_mod_id_from_mod_abbreviation(db, mod_abbreviation_of_source), commit=False)
+        else:
+            tag = TopicEntityTagSchemaPost(
+                reference_curie=reference_curie,
+                topic=topic,
+                entity=None,
+                entity_type=None,
+                species=species,
+                data_novelty=CURATOR_VALIDATION_DATA_NOVELTY,
+                data_context=CURATOR_VALIDATION_DATA_CONTEXT,
+                negated=negated,
+                note=note,
+                tag_source_id=source.tag_source_id,
+                force_insertion=True,
+                # A named owner is the creator, and the current user the updater;
+                # unnamed, the audit listener stamps the current user as both.
+                created_by=created_by,
+                updated_by=get_default_user_value() if created_by else None,
+                date_created=date_created,
+                date_updated=date_updated,
+            )
+            # validate_on_insert=False: the single revalidation below rebuilds the
+            # whole reference's edges and values once, as patch_tag/destroy_tag do.
+            tag_id, _ = create_tag(db, tag, validate_on_insert=False, commit=False)
+            outcome = "created"
+            changed_fields = {"created"}
+
         db.flush()
+        # The note takes no part in validation, so a note-only edit leaves the
+        # reference's validation edges and values as they are. commit=False: the
+        # revalidation flushes and the single commit below comes after the response
+        # is built, so a failure there (the cell's name lookups) saves nothing either.
+        if changed_fields - {"note"}:
+            revalidate_all_tags(curie_or_reference_id=str(reference_id), db=db, commit=False)
+        db.expire_all()
+        cell = _recompute_validation_cell(db, reference_id, topic)
+        result = {
+            "topic_entity_tag_id": tag_id,
+            "outcome": outcome,
+            "replaced": bool(prior),
+            "deleted_tag_ids": deleted_tag_ids,
+            "tag": _stored_verdict(db, tag_id, reference_curie),
+            **cell,
+        }
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return result
 
-    tag = TopicEntityTagSchemaPost(
-        reference_curie=reference_curie,
-        topic=topic,
-        entity=None,
-        entity_type=None,
-        species=species,
-        data_novelty=CURATOR_VALIDATION_DATA_NOVELTY,
-        data_context=CURATOR_VALIDATION_DATA_CONTEXT,
-        negated=negated,
-        note=note,
-        tag_source_id=source.tag_source_id,
-        force_insertion=True,
+
+def _curator_verdicts(db: Session, reference_id: int, tag_source_id: int, topic: str,
+                      wanted: Dict[str, Any], owner: str) -> List[TopicEntityTagModel]:
+    """``owner``'s topic-level verdicts on the curator source for this cell,
+    oldest first. Matched on the topic as stored (``wanted``, after the provider
+    derivation), plus the display tag when the derivation moved the topic into it
+    (SGD), since several display tags then share one stored topic."""
+    query = db.query(TopicEntityTagModel).filter(
+        TopicEntityTagModel.reference_id == reference_id,
+        func.upper(TopicEntityTagModel.topic) == str(wanted["topic"] or "").upper(),
+        TopicEntityTagModel.entity.is_(None),
+        TopicEntityTagModel.tag_source_id == tag_source_id,
+        TopicEntityTagModel.created_by == owner,
     )
-    tag_id, _ = create_tag(db, tag, validate_on_insert=False)
-    revalidate_all_tags(curie_or_reference_id=str(reference_id), db=db)
-    db.expire_all()
-    cell = _recompute_validation_cell(db, reference_id, topic)
+    if str(wanted["topic"] or "").upper() != str(topic or "").upper():
+        query = query.filter(TopicEntityTagModel.display_tag == wanted["display_tag"])
+    return query.order_by(TopicEntityTagModel.topic_entity_tag_id).all()
+
+
+def _update_curator_verdict(db: Session, prior: List[TopicEntityTagModel],
+                            wanted: Dict[str, Any]) -> Set[str]:
+    """Bring the oldest verdict to the ``wanted`` values in place and delete any other
+    (left over from the old delete-and-insert). Returns what changed: the field
+    names, plus "extra_deleted" when leftovers were removed."""
+    verdict = prior[0]
+    changed: Set[str] = set()
+    for field in CURATOR_VERDICT_FIELDS:
+        if getattr(verdict, field) != wanted[field]:
+            setattr(verdict, field, wanted[field])
+            changed.add(field)
+    for extra in prior[1:]:
+        db.delete(extra)
+        changed.add("extra_deleted")
+    return changed
+
+
+def _stored_verdict(db: Session, topic_entity_tag_id: int, reference_curie: str) -> Dict[str, Any]:
+    """The verdict as stored, for the validate response (SCRUM-6852): its values, its
+    source, and who is recorded as creator and last updater, by display name and by
+    raw id (the person's AGRKB curie or the automation name)."""
+    tag: TopicEntityTagModel = db.query(TopicEntityTagModel).options(
+        joinedload(TopicEntityTagModel.tag_source)).filter(
+        TopicEntityTagModel.topic_entity_tag_id == topic_entity_tag_id).one()
+    display_names = get_user_display_name_map(db, {uid for uid in (tag.created_by, tag.updated_by) if uid})
+    source = tag.tag_source
     return {
-        "topic_entity_tag_id": tag_id,
-        "replaced": replaced,
-        **cell,
+        "topic_entity_tag_id": tag.topic_entity_tag_id,
+        "reference_curie": reference_curie,
+        "topic": tag.topic,
+        "negated": tag.negated,
+        "note": tag.note,
+        "species": tag.species,
+        "display_tag": tag.display_tag,
+        "data_novelty": tag.data_novelty,
+        "data_context": tag.data_context,
+        "tag_source": {
+            "tag_source_id": source.tag_source_id,
+            "source_evidence_assertion": source.source_evidence_assertion,
+            "source_method": source.source_method,
+            "validation_type": source.validation_type,
+            "data_provider": source.data_provider,
+            "secondary_data_provider_abbreviation": source.secondary_data_provider.abbreviation,
+        },
+        # Named as on the read endpoints: created_by/updated_by is the display name
+        # where there is one, *_user_id the raw id.
+        "created_by": display_names.get(tag.created_by, tag.created_by),
+        "created_by_user_id": tag.created_by,
+        "updated_by": display_names.get(tag.updated_by, tag.updated_by),
+        "updated_by_user_id": tag.updated_by,
+        "date_created": tag.date_created.isoformat() if tag.date_created else None,
+        "date_updated": tag.date_updated.isoformat() if tag.date_updated else None,
     }
 
 
@@ -2528,13 +3263,13 @@ def get_all_topic_entity_tags_by_mod(db: Session, mod_abbreviation: str, days_up
     past_date = current_date - timedelta(days=int(days_updated))
     last_date_updated = past_date.strftime("%Y-%m-%d")
 
-    rows = db.execute(text("SELECT cr.curie, tet.*, "
-                           "get_most_current_email(u.person_id) AS email "
+    rows = db.execute(text(f"SELECT cr.curie, {audited_columns_sql(TopicEntityTagModel, 'tet')}, "
+                           "get_most_current_email(u.id) AS email "  # person.id = agent.id
                            "FROM cross_reference cr "
                            "JOIN topic_entity_tag tet ON cr.reference_id = tet.reference_id AND cr.curie_prefix = :mod_abbreviation "
-                           "JOIN tag_source tets ON tet.tag_source_id = tets.tag_source_id "
-                           "JOIN users u ON tet.updated_by = u.id "
-                           "JOIN mod m ON tets.secondary_data_provider_id = m.mod_id "
+                           "JOIN tag_source tets ON tet.tag_source_id = tets.id "
+                           "JOIN agent u ON tet.updated_by_id = u.id "
+                           "JOIN mod m ON tets.secondary_data_provider_id = m.id "
                            "WHERE m.abbreviation = :mod_abbreviation "
                            "AND tets.source_method = 'abc_literature_system' "
                            "AND tet.date_updated >= :last_date_updated"),
@@ -2555,9 +3290,9 @@ def get_all_topic_entity_tags_by_mod(db: Session, mod_abbreviation: str, days_up
 
     data = [get_tet_with_names(db, tag, curie_to_name_mapping) for tag in tags]
 
-    src_rows = db.execute(text("SELECT tets.* "
+    src_rows = db.execute(text(f"SELECT {audited_columns_sql(TagSourceModel, 'tets')} "
                                "FROM tag_source tets "
-                               "JOIN mod m ON tets.secondary_data_provider_id = m.mod_id "
+                               "JOIN mod m ON tets.secondary_data_provider_id = m.id "
                                "WHERE m.abbreviation = :mod_abbreviation "
                                "AND tets.source_method = 'abc_literature_system'"),
                           {'mod_abbreviation': mod_abbreviation}).mappings().fetchall()
@@ -2572,8 +3307,8 @@ def get_curie_to_name_mapping_for_mod(db, mod_abbreviation, last_date_updated):
 
     rows = db.execute(text("SELECT DISTINCT tet.reference_id "
                            "FROM topic_entity_tag tet "
-                           "JOIN tag_source tets ON tet.tag_source_id = tets.tag_source_id "
-                           "JOIN mod m ON tets.secondary_data_provider_id = m.mod_id "
+                           "JOIN tag_source tets ON tet.tag_source_id = tets.id "
+                           "JOIN mod m ON tets.secondary_data_provider_id = m.id "
                            "WHERE m.abbreviation = :mod_abbreviation "
                            "AND tets.source_method = 'abc_literature_system' "
                            "AND tet.date_updated >= :last_date_updated"),

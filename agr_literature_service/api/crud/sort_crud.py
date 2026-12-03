@@ -250,20 +250,23 @@ def show_sort_result(references, mod_abbreviation, db):
         for reference in references]
 
 
-def show_prepublication_pipeline(mod_abbreviation, count, db: Session):
-    query_ref_mod_curatability = db.query(
-        WorkflowTagModel
-    ).filter(
-        WorkflowTagModel.workflow_tag_id.in_(['ATP:0000103', 'ATP:0000104', 'ATP:0000106'])
+def get_references_with_curatability(mod_abbreviation, db: Session) -> List[int]:
+    """Ids of the references that have a curatability workflow tag (ATP:0000103/104/106) for this MOD."""
+    # Join through the tag's own MOD (SCRUM-6882): joining mod_corpus_association, which nothing
+    # linked to workflow_tag, made a cartesian product and ignored the MOD of the tag.
+    rows = db.query(
+        WorkflowTagModel.reference_id
     ).join(
-        ModCorpusAssociationModel.mod
+        WorkflowTagModel.mod
     ).filter(
+        WorkflowTagModel.workflow_tag_id.in_(['ATP:0000103', 'ATP:0000104', 'ATP:0000106']),
         ModModel.abbreviation == mod_abbreviation
-    )
-    wfts = query_ref_mod_curatability.all()
-    references_with_curatability = []
-    for wft in wfts:
-        references_with_curatability.append(wft.reference_id)
+    ).distinct().all()
+    return [row.reference_id for row in rows]
+
+
+def show_prepublication_pipeline(mod_abbreviation, count, db: Session):
+    references_with_curatability = get_references_with_curatability(mod_abbreviation, db)
 
     query_prepub_references = db.query(
         ReferenceModel
@@ -322,17 +325,16 @@ def get_mod_curators(db: Session, mod_abbreviation):
 
     sql_query_str = """
     SELECT DISTINCT
-        u.id,
-        get_most_current_email(u.person_id) AS email,
-        p.display_name AS name
+        p.curie AS id,
+        get_most_current_email(p.id) AS email,
+        u.display_name AS name
     FROM mod_corpus_association mca
-    JOIN mod m ON m.mod_id = mca.mod_id
-    LEFT JOIN users u ON u.id = mca.updated_by
-    LEFT JOIN person p ON p.person_id = u.person_id
+    JOIN mod m ON m.id = mca.mod_id
+    JOIN agent u ON u.id = mca.updated_by_id
+    JOIN person p ON p.id = u.id
     WHERE mca.corpus IS NOT NULL
     AND m.abbreviation = :mod_abbreviation
     AND mca.date_updated >= :one_month_ago
-    AND p.display_name IS NOT NULL
     """
     sql_query = text(sql_query_str)
     result = db.execute(sql_query, {
@@ -349,7 +351,7 @@ def get_recently_sorted_reference_ids(db: Session, mod_abbreviation, count, cura
     sql_query_str = """
         SELECT DISTINCT mcav.reference_id, mcav.date_updated
         FROM mod_corpus_association_version mcav
-        INNER JOIN mod m ON m.mod_id = mcav.mod_id
+        INNER JOIN mod m ON m.id = mcav.mod_id
         WHERE m.abbreviation = :mod_abbreviation
           AND (mcav.corpus = TRUE or mcav.corpus = FALSE)
           AND mcav.corpus_mod = TRUE
@@ -365,7 +367,9 @@ def get_recently_sorted_reference_ids(db: Session, mod_abbreviation, count, cura
     }
 
     if curator_id is not None:
-        sql_query_str += " AND mcav.updated_by = :curator_id"
+        sql_query_str += (" AND mcav.updated_by_id IN (SELECT a.id FROM agent a"
+                          " LEFT JOIN person p ON p.id = a.id"
+                          " WHERE COALESCE(p.curie, a.display_name) = :curator_id)")
         params["curator_id"] = curator_id
 
     sql_query_str += " ORDER BY mcav.date_updated DESC"

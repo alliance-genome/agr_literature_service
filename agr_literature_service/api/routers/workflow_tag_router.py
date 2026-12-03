@@ -4,13 +4,14 @@ from sqlalchemy.orm import Session
 from typing import Optional, Dict, Any
 
 from agr_literature_service.api import database
-from agr_literature_service.api.crud import workflow_tag_crud
+from agr_literature_service.api.crud import topic_entity_tag_crud, workflow_diagram_triggers, workflow_tag_crud
 from agr_literature_service.api.schemas import (
     WorkflowTagSchemaShow,
     WorkflowTagSchemaUpdate,
     WorkflowTagSchemaPost,
 )
-from agr_literature_service.api.schemas.workflow_tag_schemas import WorkflowTransitionSchemaPost
+from agr_literature_service.api.schemas.workflow_tag_schemas import WorkflowTagSchemaMerge, \
+    WorkflowTagSchemaPatchResponse, WorkflowTransitionSchemaPost
 from agr_literature_service.api.user import set_global_user_from_cognito
 from agr_literature_service.api.auth import get_authenticated_user
 from agr_literature_service.api.crud.ateam_db_helpers import atp_get_name
@@ -56,7 +57,7 @@ def destroy(
 @router.patch(
     "/{reference_workflow_tag_id}",
     status_code=status.HTTP_200_OK,
-    response_model=WorkflowTagSchemaShow,
+    response_model=WorkflowTagSchemaPatchResponse,
 )
 async def patch(
     reference_workflow_tag_id: int,
@@ -66,8 +67,30 @@ async def patch(
 ):
     set_global_user_from_cognito(db, user)
     updates = request.model_dump(exclude_unset=True)
+    # SCRUM-7000: a curator setting the curation tag "no genetic data" on "won't manually index"
+    # records their "no genetic data" verdict; ``warnings`` reports a conflicting verdict.
+    # Only looked up for the MODs it applies to (FB).
+    target = topic_entity_tag_crud.no_genetic_data_workflow_tag_target(db, reference_workflow_tag_id)
+    was_set = topic_entity_tag_crud.no_genetic_data_workflow_state(db, *target) if target else None
     workflow_tag_crud.patch(db, reference_workflow_tag_id, updates)
-    return workflow_tag_crud.show(db, reference_workflow_tag_id)
+    warnings = topic_entity_tag_crud.sync_no_genetic_data_verdict(db, *target, was_set) if target else []
+    return {**workflow_tag_crud.show(db, reference_workflow_tag_id), "warnings": warnings}
+
+
+@router.post(
+    "/merge/{reference_curie}",
+    status_code=status.HTTP_200_OK,
+)
+def merge_into_reference(
+    reference_curie: str,
+    request: WorkflowTagSchemaMerge,
+    user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
+    db: Session = db_session,
+):
+    """Reference merge (SCRUM-6845): delete ``delete_ids`` and move ``move_ids`` to ``reference_curie``,
+    in one transaction."""
+    set_global_user_from_cognito(db, user)
+    return workflow_tag_crud.merge_into_reference(db, reference_curie, request.delete_ids, request.move_ids)
 
 
 @router.get(
@@ -178,14 +201,24 @@ def transition_to_workflow_status(
     user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
     db: Session = db_session,
 ):
+    """Returns {"warnings": [...]}: SCRUM-7000 conflicts between a curator's manual indexing change
+    and the curator "no genetic data" verdict, for the curator to resolve."""
     set_global_user_from_cognito(db, user)
-    return workflow_tag_crud.transition_to_workflow_status(
+    # SCRUM-7000: only a curator's change (manual) keeps the "no genetic data" verdict in step.
+    was_set = topic_entity_tag_crud.no_genetic_data_workflow_state(
+        db, request.curie_or_reference_id, request.mod_abbreviation) if request.transition_type == "manual" \
+        else None
+    workflow_tag_crud.transition_to_workflow_status(
         db=db,
         curie_or_reference_id=request.curie_or_reference_id,
         mod_abbreviation=request.mod_abbreviation,
         new_workflow_tag_atp_id=request.new_workflow_tag_atp_id,
         transition_type=request.transition_type,
+        curation_tag=request.curation_tag,
+        note=request.note,
     )
+    return {"warnings": topic_entity_tag_crud.sync_no_genetic_data_verdict(
+        db, request.curie_or_reference_id, request.mod_abbreviation, was_set)}
 
 
 @router.get(
@@ -245,13 +278,16 @@ def get_reference_workflow_tags(
     db: Session = db_session,
 ):
     return workflow_tag_crud.get_reference_workflow_tags_by_mod(
-        db, workflow_tag_id, mod_abbreviation, startDate, endDate
+        db, mod_abbreviation=mod_abbreviation, workflow_tag_id=workflow_tag_id,
+        startDate=startDate, endDate=endDate
     )
 
 
 @router.get(
     "/reports/{workflow_tag_id}/{mod_abbreviation}",
     status_code=status.HTTP_200_OK,
+    # The default title, "Get Report Workflow Tags", suggested any workflow tag (SCRUM-6806)
+    summary="Get Report Workflow ML Pipeline Tags",
 )
 def get_report_workflow_tags(
     mod_abbreviation: str,
@@ -259,6 +295,9 @@ def get_report_workflow_tags(
     user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
     db: Session = db_session,
 ):
+    """Report on an ML pipeline process: reference classification (ATP:0000165), entity
+    extraction (ATP:0000172) or curation classification (ATP:0000311). Any other
+    workflow_tag_id returns a 422."""
     return workflow_tag_crud.report_workflow_tags(db, workflow_tag_id, mod_abbreviation)
 
 
@@ -272,6 +311,20 @@ def get_report_workflow_diagram(
     db: Session = db_session
 ):
     return workflow_tag_crud.get_workflow_tag_diagram(mod, db)
+
+
+@router.get(
+    "/workflow_diagram_triggers/{mod}",
+    status_code=status.HTTP_200_OK,
+)
+def get_workflow_diagram_triggers(
+    mod: str,
+    user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
+    db: Session = db_session
+):
+    """What starts each of the MOD's workflows: events outside every workflow
+    (entry_points) and states of one workflow that start another (handoffs)."""
+    return workflow_diagram_triggers.get_workflow_diagram_triggers(mod, db)
 
 
 @router.get(
@@ -343,7 +396,8 @@ def get_pre_curation_workflow_overview(
 ):
     """
     Get pre-curation workflow status overview for a reference across all MODs.
-    Returns workflow statuses for file upload, text conversion, email extraction,
-    topic classification, entity extraction, and curation classification.
+    Returns workflow statuses for abstract classification, file upload, text conversion,
+    email extraction, topic classification, entity extraction, community curation,
+    and curation classification.
     """
     return workflow_tag_crud.get_pre_curation_workflow_overview(db, reference_curie)

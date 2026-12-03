@@ -13,11 +13,15 @@ the resulting file listing.
 Conversion primitives (process_nxml_to_markdown / process_pdf_for_reference) are
 mocked — the real ones would call PDFX and S3.
 """
-import pytest
+from datetime import timedelta
 from unittest.mock import patch, MagicMock
 
+import pytest
+
+import agr_literature_service.api.crud.file_conversion_crud as file_conversion_crud
 import agr_literature_service.api.crud.referencefile_crud as referencefile_crud
 
+from agr_cognito_py import ModAccess
 from fastapi import HTTPException, status
 from starlette.testclient import TestClient
 
@@ -25,6 +29,7 @@ from agr_literature_service.api.main import app
 from agr_literature_service.api.schemas import ReferencefileSchemaPost
 from agr_literature_service.api.crud.referencefile_crud import create_metadata
 from agr_literature_service.api.utils.conversion_job_manager import (
+    WORKER_GONE_ERROR,
     ConversionJob,
     ConversionJobManager,
     conversion_manager,
@@ -41,18 +46,24 @@ from .fixtures import auth_headers  # noqa: F401
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
-def clear_global_manager():
-    """Reset the module-level singleton between tests."""
-    conversion_manager._jobs.clear()
-    conversion_manager._active_by_reference.clear()
+def clear_global_manager(tmp_path, monkeypatch):
+    """Give the module-level singleton a fresh, empty state directory per test
+    (SCRUM-6855: job state lives in files shared by the API workers)."""
+    monkeypatch.setattr(conversion_manager, "state_dir", str(tmp_path / "global_jobs"))
+    monkeypatch.setattr(file_conversion_crud, "_last_worker_down_alert", None)
     yield
-    conversion_manager._jobs.clear()
-    conversion_manager._active_by_reference.clear()
+
+
+def _worker_running():
+    """SCRUM-6998: PDF conversions are queued for the conversion worker, which a
+    test does not run; this makes the API see a live worker, so no worker-down
+    alert is written."""
+    return patch.object(conversion_manager, "worker_alive", return_value=True)
 
 
 @pytest.fixture
-def manager():
-    return ConversionJobManager()
+def manager(tmp_path):
+    return ConversionJobManager(state_dir=str(tmp_path / "jobs"))
 
 
 class TestSuppressUploadGuardrails:
@@ -186,8 +197,8 @@ class TestConversionJobManager:
     def test_create_new_job(self, manager):
         job = manager.create_or_get_job(reference_id=10, reference_curie="AGRKB:X",
                                         user_id="u1")
-        assert job.status == "running"
-        assert manager.get_job(job.job_id) is job
+        assert job.status == "queued"  # until the conversion worker claims it (SCRUM-6998)
+        assert manager.get_job(job.job_id) == job
         assert manager.get_active_job_for_reference(10).job_id == job.job_id
 
     def test_create_or_get_returns_existing_running(self, manager):
@@ -205,7 +216,7 @@ class TestConversionJobManager:
         second = manager.create_or_get_job(reference_id=12, reference_curie="AGRKB:Z",
                                            user_id="u")
         assert second.job_id != first.job_id
-        assert second.status == "running"
+        assert second.status == "queued"
 
     def test_record_progress_and_complete(self, manager):
         job = manager.create_or_get_job(reference_id=13, reference_curie="AGRKB:Q",
@@ -531,10 +542,7 @@ class TestConvertedEndpoint:
         _make_referencefile(db, test_reference.new_ref_curie, "paper",
                             "main", "pdf", "md5_pdf_main", pdf_type="pdf")
 
-        with patch(
-            "agr_literature_service.api.crud.file_conversion_crud.run_conversion_job",
-            return_value=None,
-        ):
+        with _worker_running():
             with TestClient(app) as client:
                 response = client.get(
                     url=f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}",
@@ -561,10 +569,7 @@ class TestConvertedEndpoint:
         _make_referencefile(db, test_reference.new_ref_curie, "paper",
                             "main", "pdf", "md5_pdf_idem", pdf_type="pdf")
 
-        with patch(
-            "agr_literature_service.api.crud.file_conversion_crud.run_conversion_job",
-            return_value=None,
-        ):
+        with _worker_running():
             with TestClient(app) as client:
                 r1 = client.get(
                     url=f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}",
@@ -587,18 +592,7 @@ class TestConvertedEndpoint:
         _make_referencefile(db, test_reference.new_ref_curie, "paper_supp",
                             "supplement", "pdf", "md5_partial_supp_pdf")
 
-        # SCRUM-6026: supplement conversion only runs for refs in corpus for
-        # WB/ZFIN/FB. This test asserts the endpoint behavior when supplement
-        # conversion is in flight, so make the eligibility helper return True
-        # (eligibility itself is unit-tested in test_pdf2md_utils.py).
-        with patch(
-            "agr_literature_service.api.crud.file_conversion_crud."
-            "is_eligible_for_supplement_conversion",
-            return_value=True,
-        ), patch(
-            "agr_literature_service.api.crud.file_conversion_crud.run_conversion_job",
-            return_value=None,
-        ):
+        with _worker_running():
             with TestClient(app) as client:
                 response = client.get(
                     url=f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}",
@@ -611,12 +605,14 @@ class TestConvertedEndpoint:
                 assert body["converted_classes"] == ["converted_merged_main"]
 
     def test_pdf_wait_true_blocks(self, db, test_reference, auth_headers):  # noqa: F811
-        """wait=true should block and return 200 when the mocked job creates the row."""
+        """wait=true waits for the queued job and returns 200 once the (mocked)
+        conversion worker has created the row and finished the job."""
         _make_referencefile(db, test_reference.new_ref_curie, "paper",
                             "main", "pdf", "md5_pdf_wait", pdf_type="pdf")
         ref_curie = test_reference.new_ref_curie
 
-        def fake_sync_job(job_id, reference_id, reference_curie, overwrite_tei_md=False):
+        def fake_worker(job_id, timeout):
+            reference_curie = conversion_manager.get_job(job_id).reference_curie
             create_metadata(
                 db,
                 ReferencefileSchemaPost(
@@ -629,11 +625,9 @@ class TestConvertedEndpoint:
                 ),
             )
             conversion_manager.complete_job(job_id, success=True)
+            return conversion_manager.get_job(job_id)
 
-        with patch(
-            "agr_literature_service.api.crud.file_conversion_crud.run_conversion_job",
-            side_effect=fake_sync_job,
-        ):
+        with patch.object(conversion_manager, "wait_for_job", side_effect=fake_worker), _worker_running():
             with TestClient(app) as client:
                 response = client.get(
                     url=f"/reference/referencefile/conversion_request/{ref_curie}?wait=true",
@@ -642,6 +636,109 @@ class TestConvertedEndpoint:
                 assert response.status_code == status.HTTP_200_OK
                 body = response.json()
                 assert body["status"] == "converted"
+
+    def test_pdf_wait_true_returns_running_when_the_worker_has_not_finished(
+            self, db, test_reference, auth_headers):  # noqa: F811
+        """SCRUM-6998: wait=true waits at most WAIT_LIMIT_SECONDS for the worker and
+        then reports the job as running, like a request without wait."""
+        _make_referencefile(db, test_reference.new_ref_curie, "paper",
+                            "main", "pdf", "md5_pdf_wait_limit", pdf_type="pdf")
+        url = f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}?wait=true"
+        with patch.object(conversion_manager, "wait_for_job",
+                          side_effect=lambda job_id, timeout: conversion_manager.get_job(job_id)) as wait, \
+                _worker_running(), TestClient(app) as client:
+            response = client.get(url=url, headers=auth_headers)
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.json()["status"] == "running"
+        assert wait.call_args.args[1] == file_conversion_crud.WAIT_LIMIT_SECONDS
+
+    def test_a_pdf_conversion_is_queued_for_the_worker(self, db, test_reference, auth_headers):  # noqa: F811
+        """SCRUM-6998: the API queues the job and reports it as running; it does not
+        run the conversion itself."""
+        from agr_literature_service.api.models import ReferenceModel
+        _make_referencefile(db, test_reference.new_ref_curie, "paper",
+                            "main", "pdf", "md5_pdf_queued", pdf_type="pdf")
+        url = f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}"
+        with patch("agr_literature_service.api.utils.conversion_processor.run_conversion_job") as run_job, \
+                _worker_running(), TestClient(app) as client:
+            first = client.get(url=f"{url}?overwrite_tei_md=true", headers=auth_headers)
+            second = client.get(url=url, headers=auth_headers)
+        run_job.assert_not_called()
+        assert first.status_code == second.status_code == status.HTTP_202_ACCEPTED
+        assert first.json()["status"] == second.json()["status"] == "running"
+        assert first.json()["job_id"] == second.json()["job_id"]
+        reference_id = db.query(ReferenceModel.reference_id).filter(
+            ReferenceModel.curie == test_reference.new_ref_curie).scalar()
+        job = conversion_manager.get_active_job_for_reference(reference_id)
+        assert job.status == "queued"
+        assert job.overwrite_tei_md is True
+
+    def test_worker_down_is_alerted_on_stderr_once(self, db, test_reference, auth_headers, capsys):  # noqa: F811
+        """SCRUM-6998: with no live conversion worker, the API writes one fixed line to
+        stderr (an ERROR in the log store), at most every 10 minutes per process."""
+        _make_referencefile(db, test_reference.new_ref_curie, "paper",
+                            "main", "pdf", "md5_pdf_worker_down", pdf_type="pdf")
+        url = f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}"
+        capsys.readouterr()
+        with patch.object(conversion_manager, "worker_alive", return_value=False), \
+                TestClient(app) as client:
+            client.get(url=url, headers=auth_headers)  # queues the job
+            client.get(url=url, headers=auth_headers)  # polls it
+        err = capsys.readouterr().err
+        assert err.count(file_conversion_crud.WORKER_DOWN_ALERT) == 1
+
+    @pytest.mark.parametrize("wait", [False, True])
+    def test_request_that_loses_the_race_does_not_run_the_job_again(
+            self, db, test_reference, auth_headers, wait):  # noqa: F811
+        """SCRUM-6855: two requests can both miss the "job already running" check (it is
+        not atomic with starting a job). The one that does not create the job must
+        report it as running, not run the conversion a second time."""
+        from agr_literature_service.api.models import ReferenceModel
+        _make_referencefile(db, test_reference.new_ref_curie, "paper",
+                            "main", "pdf", "md5_pdf_race", pdf_type="pdf")
+        reference_id = db.query(ReferenceModel.reference_id).filter(
+            ReferenceModel.curie == test_reference.new_ref_curie).scalar()
+        first, created = conversion_manager.start_job(reference_id, test_reference.new_ref_curie, "first")
+        assert created is True
+        with patch.object(conversion_manager, "get_active_job_for_reference", return_value=None), \
+                patch.object(conversion_manager, "wait_for_job") as run_job:
+            url = (f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}"
+                   f"?wait={str(wait).lower()}")
+            with TestClient(app) as client:
+                response = client.get(url=url, headers=auth_headers)
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.json()["status"] == "running"
+        assert response.json()["job_id"] == first.job_id
+        run_job.assert_not_called()
+
+    def test_a_recent_failure_is_reported_until_retry(self, db, test_reference, auth_headers):  # noqa: F811
+        """SCRUM-6855 review: a poll without wait used to start a new job after every
+        failure, so the poller only ever saw "running". A recent failure is now
+        reported as failed, and retry=true starts again, naming the failed job."""
+        from agr_literature_service.api.models import ReferenceModel
+        _make_referencefile(db, test_reference.new_ref_curie, "paper",
+                            "main", "pdf", "md5_pdf_failed_hold", pdf_type="pdf")
+        reference_id = db.query(ReferenceModel.reference_id).filter(
+            ReferenceModel.curie == test_reference.new_ref_curie).scalar()
+        failed, _ = conversion_manager.start_job(reference_id, test_reference.new_ref_curie, "first")
+        conversion_manager.complete_job(failed.job_id, success=False, error="pdfx 500")
+        url = f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}"
+        with _worker_running(), TestClient(app) as client:
+            polled = client.get(url=url, headers=auth_headers)
+            assert polled.status_code == status.HTTP_200_OK
+            assert polled.json()["status"] == "failed"
+            assert polled.json()["job_id"] == failed.job_id
+            assert "pdfx 500" in polled.json()["error_message"]
+            assert conversion_manager.get_active_job_for_reference(reference_id) is None
+
+            retried = client.get(url=f"{url}?retry=true", headers=auth_headers)
+        assert retried.status_code == status.HTTP_202_ACCEPTED
+        assert retried.json()["status"] == "running"
+        assert retried.json()["job_id"] != failed.job_id
+        assert retried.json()["previous_job_id"] == failed.job_id
+        queued = conversion_manager.get_active_job_for_reference(reference_id)
+        assert queued.job_id == retried.json()["job_id"]
+        assert queued.status == "queued"
 
     def test_reference_not_found(self, db, auth_headers):  # noqa: F811
         """Unknown curie → 404."""
@@ -658,10 +755,7 @@ class TestConvertedEndpoint:
         _make_referencefile(db, test_reference.new_ref_curie, "paper",
                             "main", "pdf", "md5_pdf_progress", pdf_type="pdf")
 
-        with patch(
-            "agr_literature_service.api.crud.file_conversion_crud.run_conversion_job",
-            return_value=None,
-        ):
+        with _worker_running():
             with TestClient(app) as client:
                 r1 = client.get(
                     url=f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}",
@@ -692,6 +786,458 @@ class TestConvertedEndpoint:
                 assert entry["converted"] is None
                 assert entry["status"] == "failed"
                 assert entry["error"] == "pdfx 500"
+
+
+class TestDryRun:
+    """SCRUM-6980: ``dry_run=true`` reports the conversion status without ever
+    starting, restarting or running a conversion."""
+
+    @staticmethod
+    def _url(curie):
+        return f"/reference/referencefile/conversion_request/{curie}?dry_run=true"
+
+    @staticmethod
+    def _reference_id(db, curie):  # noqa: F811
+        from agr_literature_service.api.models import ReferenceModel
+        return db.query(ReferenceModel.reference_id).filter(
+            ReferenceModel.curie == curie).scalar()
+
+    def test_pending_pdf_is_not_converted_and_starts_nothing(
+            self, db, test_reference, auth_headers):  # noqa: F811
+        curie = test_reference.new_ref_curie
+        _make_referencefile(db, curie, "paper", "main", "pdf", "md5_dry_pdf", pdf_type="pdf")
+        with patch.object(conversion_manager, "start_job") as run_job, TestClient(app) as client:
+            response = client.get(url=self._url(curie), headers=auth_headers)
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert body["status"] == "not_converted"
+        assert body["would_start"] is True
+        assert body["failure_reason"] is None
+        assert body["job_id"] is None
+        assert len(body["per_file_progress"]) == 1
+        entry = body["per_file_progress"][0]
+        assert entry["status"] == "pending"
+        assert entry["source"]["display_name"] == "paper"
+        assert entry["source"]["referencefile_id"] is not None
+        assert entry["converted"]["display_name"] == "paper_merged"
+        assert entry["converted"]["file_class"] == "converted_merged_main"
+        assert entry["converted"]["referencefile_id"] is None
+        run_job.assert_not_called()
+        assert conversion_manager.get_last_job_for_reference(
+            self._reference_id(db, curie)) is None
+
+    def test_pending_nxml_is_not_converted_inline(self, db, test_reference, auth_headers):  # noqa: F811
+        """The nXML path normally converts inline; a dry run must not."""
+        curie = test_reference.new_ref_curie
+        _make_referencefile(db, curie, "nxml_source", "nXML", "xml", "md5_dry_nxml")
+        with patch(f"{CRUD_MOD}.process_nxml_to_markdown") as convert_nxml, \
+                TestClient(app) as client:
+            response = client.get(url=self._url(curie), headers=auth_headers)
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert body["status"] == "not_converted"
+        assert body["per_file_progress"][0]["converted"]["display_name"] == "nxml_source_nxml"
+        convert_nxml.assert_not_called()
+
+    def test_running_job_is_reported(self, db, test_reference, auth_headers):  # noqa: F811
+        curie = test_reference.new_ref_curie
+        _make_referencefile(db, curie, "paper", "main", "pdf", "md5_dry_running", pdf_type="pdf")
+        job, _ = conversion_manager.start_job(self._reference_id(db, curie), curie, "someone")
+        with patch.object(conversion_manager, "start_job") as run_job, TestClient(app) as client:
+            response = client.get(url=self._url(curie), headers=auth_headers)
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.json()["status"] == "running"
+        assert response.json()["would_start"] is False
+        assert response.json()["job_id"] == job.job_id
+        run_job.assert_not_called()
+
+    def _failed_job(self, db, curie, md5):  # noqa: F811
+        _make_referencefile(db, curie, "paper", "main", "pdf", md5, pdf_type="pdf")
+        failed, _ = conversion_manager.start_job(self._reference_id(db, curie), curie, "someone")
+        conversion_manager.record_file_progress(failed.job_id, source_display_name="paper",
+                                                source_file_class="main", success=False,
+                                                error="pdfx 500")
+        conversion_manager.complete_job(failed.job_id, success=False)
+        return failed
+
+    def test_failure_is_reported_even_with_retry(self, db, test_reference, auth_headers):  # noqa: F811
+        """A request would restart the job with retry=true; a dry run reports the
+        failure and ignores retry. Inside the hold a request without retry would
+        not start a job either."""
+        curie = test_reference.new_ref_curie
+        failed = self._failed_job(db, curie, "md5_dry_failed")
+        with patch.object(conversion_manager, "start_job") as run_job, TestClient(app) as client:
+            response = client.get(url=f"{self._url(curie)}&retry=true", headers=auth_headers)
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert body["status"] == "failed"
+        assert body["failure_reason"] == "conversion_failed"
+        assert body["would_start"] is False
+        assert body["job_id"] == failed.job_id
+        assert "paper: pdfx 500" in body["error_message"]
+        assert body["per_file_progress"][0]["status"] == "failed"
+        run_job.assert_not_called()
+
+    def test_failure_past_the_hold_would_start_but_starts_nothing(
+            self, db, test_reference, auth_headers):  # noqa: F811
+        """After FAILED_JOB_HOLD a request would start again: the dry run says so
+        (would_start) and still reports the failure without starting a job."""
+        curie = test_reference.new_ref_curie
+        failed = self._failed_job(db, curie, "md5_dry_failed_old")
+        with patch("agr_literature_service.api.utils.conversion_job_manager.FAILED_JOB_HOLD",
+                   timedelta(0)), \
+                patch.object(conversion_manager, "start_job") as run_job, TestClient(app) as client:
+            response = client.get(url=self._url(curie), headers=auth_headers)
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert body["status"] == "failed"
+        assert body["failure_reason"] == "conversion_failed"
+        assert body["would_start"] is True
+        assert body["job_id"] == failed.job_id
+        run_job.assert_not_called()
+        reference_id = self._reference_id(db, curie)
+        assert conversion_manager.get_active_job_for_reference(reference_id) is None
+        assert conversion_manager.get_last_job_for_reference(reference_id).job_id == failed.job_id
+
+    def test_failure_in_hold_would_start_when_only_inline_work_is_left(
+            self, db, test_reference, auth_headers):  # noqa: F811
+        """Inside the hold, a request whose remaining work is Office only converts
+        it inline without checking the hold, so would_start is true."""
+        curie = test_reference.new_ref_curie
+        failed = self._failed_job(db, curie, "md5_dry_inline_pdf")
+        _make_referencefile(db, curie, "paper_merged", "converted_merged_main", "md", "md5_dry_inline_md")
+        _make_referencefile(db, curie, "table_s1", "supplement", "xlsx", "md5_dry_inline_xlsx")
+        with patch(f"{CRUD_MOD}.process_office_to_markdown") as convert_office, \
+                patch.object(conversion_manager, "start_job") as run_job, TestClient(app) as client:
+            response = client.get(url=self._url(curie), headers=auth_headers)
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert body["status"] == "failed"
+        assert body["failure_reason"] == "conversion_failed"
+        assert body["would_start"] is True
+        assert body["job_id"] == failed.job_id
+        convert_office.assert_not_called()
+        run_job.assert_not_called()
+
+    def test_worker_gone_is_reported_as_failed_not_restarted(
+            self, db, test_reference, auth_headers):  # noqa: F811
+        curie = test_reference.new_ref_curie
+        _make_referencefile(db, curie, "paper", "main", "pdf", "md5_dry_gone", pdf_type="pdf")
+        job, _ = conversion_manager.start_job(self._reference_id(db, curie), curie, "someone")
+        # the conversion worker stopped before finishing it MAX_RESUMES times
+        conversion_manager.claim_next_job("worker")
+        conversion_manager.complete_job(job.job_id, success=False, error=WORKER_GONE_ERROR)
+        with patch.object(conversion_manager, "start_job") as run_job, TestClient(app) as client:
+            response = client.get(url=self._url(curie), headers=auth_headers)
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert body["status"] == "failed"
+        assert body["failure_reason"] == "worker_exited"
+        assert body["would_start"] is True
+        assert body["job_id"] == job.job_id
+        run_job.assert_not_called()
+        # no second job: the worker-gone job is still the reference's last one
+        reference_id = self._reference_id(db, curie)
+        assert conversion_manager.get_active_job_for_reference(reference_id) is None
+        assert conversion_manager.get_last_job_for_reference(reference_id).job_id == job.job_id
+
+    def test_converted_does_not_sync_mods_or_tags(self, db, test_reference, auth_headers):  # noqa: F811
+        curie = test_reference.new_ref_curie
+        _make_referencefile(db, curie, "paper", "main", "pdf", "md5_dry_conv_pdf", pdf_type="pdf")
+        _make_referencefile(db, curie, "paper_merged", "converted_merged_main", "md", "md5_dry_conv_md")
+        with patch(f"{CRUD_MOD}.sync_converted_file_mods_to_sources") as sync_mods, \
+                patch(f"{CRUD_MOD}.transition_completed_text_convert_tags") as transition, \
+                TestClient(app) as client:
+            response = client.get(url=self._url(curie), headers=auth_headers)
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["status"] == "converted"
+        assert response.json()["would_start"] is False
+        assert response.json()["converted_classes"] == ["converted_merged_main"]
+        sync_mods.assert_not_called()
+        transition.assert_not_called()
+
+    def test_no_sources(self, db, test_reference, auth_headers):  # noqa: F811
+        with TestClient(app) as client:
+            response = client.get(url=self._url(test_reference.new_ref_curie), headers=auth_headers)
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["status"] == "no_sources"
+        assert response.json()["would_start"] is False
+
+    def test_pending_office_supplement_is_not_converted_inline(
+            self, db, test_reference, auth_headers):  # noqa: F811
+        """Office supplements normally convert inline; a dry run must not."""
+        curie = test_reference.new_ref_curie
+        _make_referencefile(db, curie, "table_s1", "supplement", "xlsx", "md5_dry_office")
+        with patch(f"{CRUD_MOD}.process_office_to_markdown") as convert_office, \
+                patch.object(conversion_manager, "start_job") as run_job, TestClient(app) as client:
+            response = client.get(url=self._url(curie), headers=auth_headers)
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert body["status"] == "not_converted"
+        assert body["would_start"] is True
+        assert body["per_file_progress"][0]["converted"]["display_name"] == "table_s1_xlsx"
+        convert_office.assert_not_called()
+        run_job.assert_not_called()
+        assert conversion_manager.get_last_job_for_reference(
+            self._reference_id(db, curie)) is None
+
+    def test_caller_without_access_gets_403(self, db, test_reference, auth_headers):  # noqa: F811
+        curie = test_reference.new_ref_curie
+        _make_referencefile(db, curie, "paper", "main", "pdf", "md5_dry_403", pdf_type="pdf")
+        with patch("agr_literature_service.api.routers.referencefile_router.get_mod_access",
+                   return_value=ModAccess.NO_ACCESS), \
+                patch.object(conversion_manager, "start_job") as run_job, TestClient(app) as client:
+            response = client.get(url=self._url(curie), headers=auth_headers)
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        run_job.assert_not_called()
+        assert conversion_manager.get_last_job_for_reference(
+            self._reference_id(db, curie)) is None
+
+
+class TestPageProvenanceLinks:
+    """SCRUM-6977: PDFX's page map (JSON, same display_name as the merged
+    Markdown) is linked from the conversion response and from show_all."""
+
+    @staticmethod
+    def _paper(db, curie):  # noqa: F811
+        _make_referencefile(db, curie, "paper", "main", "pdf", "md5_pp_pdf", pdf_type="pdf")
+        _make_referencefile(db, curie, "paper_merged", "converted_merged_main", "md", "md5_pp_md")
+        _make_referencefile(db, curie, "supp", "supplement", "pdf", "md5_pp_supp")
+        _make_referencefile(db, curie, "supp_merged", "converted_merged_supplement", "md", "md5_pp_supp_md")
+        main_map = _make_referencefile(db, curie, "paper_merged", "converted_page_provenance_main",
+                                       "json", "md5_pp_json")
+        supp_map = _make_referencefile(db, curie, "supp_merged", "converted_page_provenance_supplement",
+                                       "json", "md5_pp_supp_json")
+        return main_map, supp_map
+
+    def test_conversion_response_names_each_page_map(self, db, test_reference, auth_headers):  # noqa: F811
+        main_map, supp_map = self._paper(db, test_reference.new_ref_curie)
+        with TestClient(app) as client:
+            response = client.get(
+                url=f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}",
+                headers=auth_headers,
+            )
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert body["status"] == "converted"
+        by_name = {e["converted"]["display_name"]: e["converted"] for e in body["per_file_progress"]}
+        assert by_name["paper_merged"]["page_provenance_referencefile_id"] == main_map
+        assert by_name["supp_merged"]["page_provenance_referencefile_id"] == supp_map
+        # the page maps are not converted files of their own
+        assert len(body["per_file_progress"]) == 2
+
+    def test_markdown_without_page_map_has_none(self, db, test_reference, auth_headers):  # noqa: F811
+        curie = test_reference.new_ref_curie
+        _make_referencefile(db, curie, "nxml_source", "nXML", "xml", "md5_pp_nxml")
+        _make_referencefile(db, curie, "nxml_source_nxml", "converted_merged_main", "md", "md5_pp_nxml_md")
+        with TestClient(app) as client:
+            response = client.get(url=f"/reference/referencefile/conversion_request/{curie}",
+                                  headers=auth_headers)
+        converted = response.json()["per_file_progress"][0]["converted"]
+        assert converted["display_name"] == "nxml_source_nxml"
+        assert converted["page_provenance_referencefile_id"] is None
+
+    def test_show_all_gives_each_page_map_its_source_pdf(self, db, test_reference, auth_headers):  # noqa: F811
+        main_map, supp_map = self._paper(db, test_reference.new_ref_curie)
+        with TestClient(app) as client:
+            response = client.get(
+                url=f"/reference/referencefile/show_all/{test_reference.new_ref_curie}",
+                headers=auth_headers,
+            )
+        assert response.status_code == status.HTTP_200_OK
+        by_id = {f["referencefile_id"]: f for f in response.json()}
+        assert by_id[main_map]["source"]["display_name"] == "paper"
+        assert by_id[main_map]["source"]["file_class"] == "main"
+        assert by_id[supp_map]["source"]["display_name"] == "supp"
+        assert by_id[supp_map]["source"]["file_class"] == "supplement"
+
+
+# ---------------------------------------------------------------------------
+# Office supplements (SCRUM-6589): xlsx / docx convert in-process, the
+# converted row is ``{display_name}_{extension}``.
+# ---------------------------------------------------------------------------
+
+CRUD_MOD = "agr_literature_service.api.crud.file_conversion_crud"
+
+
+def _ref_file_stub(display_name, file_class, file_extension, rf_id):
+    rf = MagicMock()
+    rf.display_name = display_name
+    rf.file_class = file_class
+    rf.file_extension = file_extension
+    rf.referencefile_id = rf_id
+    return rf
+
+
+class TestOfficeSourceInference:
+    """No DB: the display_name suffix convention for Office-derived Markdown."""
+
+    def test_office_suffix_resolves_to_the_row_with_matching_extension(self):
+        from agr_literature_service.api.crud.file_conversion_crud import _infer_source_info
+
+        reference = MagicMock()
+        reference.referencefiles = [
+            _ref_file_stub("table_s1", "supplement", "pdf", 1),
+            _ref_file_stub("table_s1", "supplement", "xlsx", 2),
+            _ref_file_stub("table_s1", "supplement", "docx", 3),
+        ]
+        xlsx = _infer_source_info(reference, "table_s1_xlsx", "converted_merged_supplement")
+        docx = _infer_source_info(reference, "table_s1_docx", "converted_merged_supplement")
+        assert xlsx == {"display_name": "table_s1", "file_class": "supplement", "referencefile_id": 2}
+        assert docx == {"display_name": "table_s1", "file_class": "supplement", "referencefile_id": 3}
+
+    def test_office_suffix_only_applies_to_supplement_markdown(self):
+        from agr_literature_service.api.crud.file_conversion_crud import _infer_source_info
+
+        reference = MagicMock()
+        reference.referencefiles = [_ref_file_stub("paper", "supplement", "xlsx", 2)]
+        assert _infer_source_info(reference, "paper_xlsx", "converted_merged_main") is None
+
+    def test_expected_source_files_include_pending_office_supplements(self):
+        from agr_literature_service.api.crud.file_conversion_crud import (
+            _expected_source_files_from_assessment,
+        )
+
+        assessment = {
+            "pending_main": [],
+            "pending_supplements": [_ref_file_stub("supp", "supplement", "pdf", 5)],
+            "pending_office_supplements": [_ref_file_stub("table_s1", "supplement", "xlsx", 6)],
+        }
+        expected = _expected_source_files_from_assessment(assessment)
+        assert [e["expected_converted_display_name"] for e in expected] == [
+            "supp_merged", "table_s1_xlsx",
+        ]
+        assert {e["expected_converted_file_class"] for e in expected} == {
+            "converted_merged_supplement",
+        }
+        assert expected[1]["source_file_class"] == "supplement"
+        assert expected[1]["source_referencefile_id"] == 6
+
+
+class TestOfficeSupplementConversion:
+
+    def test_assessment_detects_pending_office_supplement(self, db, test_reference, auth_headers):  # noqa: F811
+        from agr_literature_service.api.crud.file_conversion_crud import _assess_reference
+        from agr_literature_service.api.crud.reference_utils import get_reference
+
+        _make_referencefile(db, test_reference.new_ref_curie, "table_s1",
+                            "supplement", "xlsx", "md5_office_xlsx_assess")
+
+        reference = get_reference(db=db, curie_or_reference_id=test_reference.new_ref_curie,
+                                  load_referencefiles=True)
+        assessment = _assess_reference(db, reference)
+
+        assert assessment["supp_office_available"] is True
+        assert assessment["supp_pdf_available"] is False
+        assert [f.display_name for f in assessment["pending_office_supplements"]] == ["table_s1"]
+        assert assessment["supp_missing"] is True
+        # Office supplements convert in-process: no PDFX, no background job.
+        assert assessment["needs_async"] is False
+
+    def test_office_supplement_converts_synchronously(self, db, test_reference, auth_headers):  # noqa: F811
+        """An xlsx supplement with no converted row → converted inline, 200
+        with status=converted and the Office-derived row in per_file_progress."""
+        _make_referencefile(db, test_reference.new_ref_curie, "table_s1",
+                            "supplement", "xlsx", "md5_office_xlsx_sync")
+
+        def fake_process_office(*, db, office_ref_file, reference_curie, mod_abbreviation,
+                                s3_client=None):
+            create_metadata(
+                db,
+                ReferencefileSchemaPost(
+                    reference_curie=reference_curie,
+                    display_name=f"{office_ref_file.display_name}_{office_ref_file.file_extension}",
+                    file_class="converted_merged_supplement",
+                    file_publication_status="final",
+                    file_extension="md",
+                    md5sum="md5_generated_office_md",
+                ),
+            )
+            return True, None
+
+        with patch(f"{CRUD_MOD}.process_office_to_markdown", side_effect=fake_process_office), \
+                patch.object(conversion_manager, "start_job") as background_job:
+            with TestClient(app) as client:
+                response = client.get(
+                    url=f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}",
+                    headers=auth_headers,
+                )
+        background_job.assert_not_called()
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert body["status"] == "converted"
+        assert body["converted_classes"] == ["converted_merged_supplement"]
+        assert len(body["per_file_progress"]) == 1
+        entry = body["per_file_progress"][0]
+        assert entry["status"] == "success"
+        assert entry["source"]["display_name"] == "table_s1"
+        assert entry["source"]["file_class"] == "supplement"
+        assert entry["converted"]["display_name"] == "table_s1_xlsx"
+        assert entry["converted"]["file_class"] == "converted_merged_supplement"
+        assert entry["converted"]["referencefile_id"] is not None
+
+    def test_office_conversion_failure_reports_failed(self, db, test_reference, auth_headers):  # noqa: F811
+        _make_referencefile(db, test_reference.new_ref_curie, "methods",
+                            "supplement", "docx", "md5_office_docx_fail")
+
+        with patch(f"{CRUD_MOD}.process_office_to_markdown", return_value=(False, "bad zip")):
+            with TestClient(app) as client:
+                response = client.get(
+                    url=f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}",
+                    headers=auth_headers,
+                )
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert body["status"] == "failed"
+        assert "Office supplement 'methods': bad zip" in body["error_message"]
+
+    def test_office_with_pdf_supplement_goes_async_and_seeds_both(self, db, test_reference, auth_headers):  # noqa: F811
+        """A PDF supplement still needs PDFX, so the job runs in the background;
+        the Office supplement is seeded as pending alongside it."""
+        _make_referencefile(db, test_reference.new_ref_curie, "supp",
+                            "supplement", "pdf", "md5_office_mix_pdf")
+        _make_referencefile(db, test_reference.new_ref_curie, "table_s1",
+                            "supplement", "xlsx", "md5_office_mix_xlsx")
+
+        with _worker_running():
+            with TestClient(app) as client:
+                response = client.get(
+                    url=f"/reference/referencefile/conversion_request/{test_reference.new_ref_curie}",
+                    headers=auth_headers,
+                )
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        body = response.json()
+        assert body["status"] == "running"
+        pending = {e["converted"]["display_name"]: e for e in body["per_file_progress"]}
+        assert set(pending) == {"supp_merged", "table_s1_xlsx"}
+        assert all(e["status"] == "pending" for e in pending.values())
+        assert pending["table_s1_xlsx"]["source"]["display_name"] == "table_s1"
+        assert pending["table_s1_xlsx"]["converted"]["file_class"] == "converted_merged_supplement"
+
+    def test_supplements_pending_outside_wb_zfin_fb(self, db, test_reference, auth_headers):  # noqa: F811
+        """SCRUM-6978: the on-demand request converts supplements for every
+        group. A reference in no WB/ZFIN/FB corpus (the batch job would skip
+        its supplements) still has its PDF and Office supplements pending."""
+        from agr_literature_service.api.crud.file_conversion_crud import _assess_reference
+        from agr_literature_service.api.crud.reference_utils import get_reference
+        from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
+            is_eligible_for_supplement_conversion,
+        )
+
+        _make_referencefile(db, test_reference.new_ref_curie, "supp",
+                            "supplement", "pdf", "md5_any_group_supp_pdf")
+        _make_referencefile(db, test_reference.new_ref_curie, "table_s1",
+                            "supplement", "xlsx", "md5_any_group_supp_xlsx")
+
+        reference = get_reference(db=db, curie_or_reference_id=test_reference.new_ref_curie,
+                                  load_referencefiles=True)
+        assert is_eligible_for_supplement_conversion(db, reference.reference_id) is False
+        assessment = _assess_reference(db, reference)
+
+        assert [f.display_name for f in assessment["pending_supplements"]] == ["supp"]
+        assert [f.display_name for f in assessment["pending_office_supplements"]] == ["table_s1"]
+        assert assessment["supp_missing"] is True
+        assert assessment["needs_async"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -826,10 +1372,6 @@ class TestSupplementFailureTagTransition:
         )
 
         with patch(
-            "agr_literature_service.api.crud.file_conversion_crud."
-            "is_eligible_for_supplement_conversion",
-            return_value=True,
-        ), patch(
             "agr_literature_service.api.crud.workflow_tag_crud.get_jobs",
             return_value=self._fake_job_for(reference, test_mod.new_mod_id),
         ):
@@ -870,10 +1412,6 @@ class TestSupplementFailureTagTransition:
         )
 
         with patch(
-            "agr_literature_service.api.crud.file_conversion_crud."
-            "is_eligible_for_supplement_conversion",
-            return_value=True,
-        ), patch(
             "agr_literature_service.api.crud.workflow_tag_crud.get_jobs",
             return_value=self._fake_job_for(reference, test_mod.new_mod_id),
         ), patch(
@@ -907,10 +1445,6 @@ class TestSupplementFailureTagTransition:
         )
 
         with patch(
-            "agr_literature_service.api.crud.file_conversion_crud."
-            "is_eligible_for_supplement_conversion",
-            return_value=True,
-        ), patch(
             "agr_literature_service.api.crud.workflow_tag_crud.get_jobs",
             return_value=self._fake_job_for(reference, test_mod.new_mod_id),
         ), patch(

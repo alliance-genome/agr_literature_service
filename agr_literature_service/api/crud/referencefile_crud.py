@@ -7,9 +7,12 @@ import shutil
 import tarfile
 import tempfile
 from itertools import count
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
+from urllib.parse import quote
 
 import boto3  # type: ignore
+from boto3.exceptions import Boto3Error  # type: ignore
+from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
 from fastapi import HTTPException, status, UploadFile
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import and_, or_, text, select
@@ -23,7 +26,7 @@ from agr_literature_service.api.crud.referencefile_utils import read_referencefi
 from agr_literature_service.api.crud.referencefile_mod_utils import create as create_mod_connection, \
     destroy as destroy_mod_association
 from agr_literature_service.api.crud.workflow_tag_crud import get_current_workflow_status, \
-    transition_to_workflow_status, is_file_upload_blocked, create as create_wft, \
+    transition_to_workflow_status, is_file_upload_blocked, \
     reset_workflow_tags_after_deleting_main_pdf
 from agr_literature_service.api.crud.topic_entity_tag_utils import delete_non_manual_tets, \
     has_manual_tet
@@ -34,7 +37,6 @@ from agr_literature_service.api.s3.upload import upload_file_to_bucket
 from agr_literature_service.api.schemas.referencefile_mod_schemas import ReferencefileModSchemaPost
 from agr_literature_service.api.schemas.referencefile_schemas import ReferencefileSchemaPost, \
     ReferencefileSchemaRelated, ReferencefileSchemaUpdate
-from agr_literature_service.api.schemas.workflow_tag_schemas import WorkflowTagSchemaPost
 from agr_literature_service.api.schemas.response_message_schemas import messageEnum
 from agr_literature_service.lit_processing.utils.s3_utils import download_file_from_s3
 from agr_literature_service.api.crud.reference_utils import normalize_reference_curie
@@ -66,6 +68,9 @@ text_conversion_process_atp_id = "ATP:0000161"
 # global): the standalone backfill runs in its own process, so this never leaks
 # into the API or cron conversion processes.
 _suppress_upload_guardrails = False
+
+# Files an author submitted to a MOD (e.g. FlyBase datasets), kept as sent
+USER_SUBMITTED_FILE_CLASS = "user_submitted"
 
 
 def set_suppress_upload_guardrails(value: bool) -> None:
@@ -168,6 +173,18 @@ _CONVERTED_DISPLAY_NAME_SUFFIXES = (
     "_merged", "_grobid", "_docling", "_marker", "_tei", "_nxml",
 )
 
+# Office supplements (SCRUM-6589) convert to "{display_name}_{extension}"
+# (Table_S1.xlsx -> Table_S1_xlsx), so the suffix also names the source's
+# extension: a PDF, an xlsx and a docx sharing a display_name each link only
+# to their own Markdown. Kept in sync with pdf2md_utils.OFFICE_SUPPLEMENT_FORMATS.
+_OFFICE_CONVERTED_SUFFIXES = {"_xlsx": "xlsx", "_xlsm": "xlsm", "_docx": "docx", "_docm": "docm"}
+
+
+def _office_suffix_for_source(source_ref_file: ReferencefileModel) -> Optional[str]:
+    """The Office-derived suffix a source row would produce, or None."""
+    suffix = f"_{(source_ref_file.file_extension or '').lower()}"
+    return suffix if suffix in _OFFICE_CONVERTED_SUFFIXES else None
+
 
 def _find_converted_derived_for_source(db: Session,
                                        source_ref_file: ReferencefileModel) -> List[dict]:
@@ -188,12 +205,18 @@ def _find_converted_derived_for_source(db: Session,
     ).all()
     derived: List[dict] = []
     source_display_name = source_ref_file.display_name or ""
+    office_suffix = _office_suffix_for_source(source_ref_file)
     for r in rows:
         display_name = r.display_name or ""
         if not display_name.startswith(source_display_name):
             continue
         suffix = display_name[len(source_display_name):]
-        if suffix not in _CONVERTED_DISPLAY_NAME_SUFFIXES:
+        if suffix in _OFFICE_CONVERTED_SUFFIXES:
+            # Office-derived Markdown belongs to the source with that extension only.
+            if suffix != office_suffix:
+                continue
+        elif suffix not in _CONVERTED_DISPLAY_NAME_SUFFIXES or office_suffix is not None:
+            # PDFX / nXML / TEI suffixes never belong to an Office source.
             continue
         derived.append({
             "referencefile_id": int(r.referencefile_id),
@@ -211,6 +234,23 @@ def _find_converted_derived_for_source(db: Session,
 _SOURCE_FILE_CLASSES_FOR_CONVERTED: dict = {}
 for _src_cls, _conv_cls in _CONVERTED_FILE_CLASS_FOR_SOURCE.items():
     _SOURCE_FILE_CLASSES_FOR_CONVERTED.setdefault(_conv_cls, set()).add(_src_cls)
+
+# SCRUM-6977: the class of PDFX's page map of a merged Markdown, by the class of
+# the source PDF. This is the one definition; the mappings below and
+# pdf2md_utils and file_conversion_crud derive from it.
+PAGE_PROVENANCE_FILE_CLASSES: Dict[str, str] = {
+    "main": "converted_page_provenance_main",
+    "supplement": "converted_page_provenance_supplement",
+}
+# merged Markdown class -> the class of its page map
+PAGE_PROVENANCE_FILE_CLASS_FOR_MERGED: Dict[str, str] = {
+    f"converted_merged_{source_class}": page_map_class
+    for source_class, page_map_class in PAGE_PROVENANCE_FILE_CLASSES.items()
+}
+# A page map shares its Markdown's display_name ({source}_merged), so it
+# resolves to the same source PDF.
+for _src_cls, _page_map_cls in PAGE_PROVENANCE_FILE_CLASSES.items():
+    _SOURCE_FILE_CLASSES_FOR_CONVERTED[_page_map_cls] = {_src_cls}
 
 
 def _source_dict(rf: ReferencefileModel) -> dict:
@@ -231,6 +271,8 @@ def _find_source_for_derived(ref_file: ReferencefileModel, all_files: List[Refer
       (precomputed in ``embedding_source_by_id``: parquet rf id -> source rf).
     - converted_merged_* md -> its source PDF/nXML, via the display-name
       suffix convention (reverse of _find_converted_derived_for_source).
+    - converted_page_provenance_* json -> the source PDF of the merged md it
+      describes, by the same convention (SCRUM-6977).
     Returns the source dict or None when it can't be resolved (e.g. figures,
     source deleted, or convention miss) -- ``source`` is nullable by design.
     """
@@ -241,11 +283,20 @@ def _find_source_for_derived(ref_file: ReferencefileModel, all_files: List[Refer
     if not source_classes:
         return None
     display_name = ref_file.display_name or ""
+    for suffix, extension in _OFFICE_CONVERTED_SUFFIXES.items():
+        if display_name.endswith(suffix):
+            base = display_name[: len(display_name) - len(suffix)]
+            for cand in all_files:
+                if (cand.file_class in source_classes and cand.display_name == base
+                        and (cand.file_extension or "").lower() == extension):
+                    return _source_dict(cand)
+            return None
     for suffix in _CONVERTED_DISPLAY_NAME_SUFFIXES:
         if display_name.endswith(suffix):
             base = display_name[: len(display_name) - len(suffix)]
             for cand in all_files:
-                if cand.file_class in source_classes and cand.display_name == base:
+                if (cand.file_class in source_classes and cand.display_name == base
+                        and _office_suffix_for_source(cand) is None):
                     return _source_dict(cand)
     return None
 
@@ -391,7 +442,7 @@ def check_file_upload_status_change(db, referencefile, request):
                                                                       text_conversion_process_atp_id,
                                                                       referenceMod.mod.abbreviation)
                     if workflow_tag_atp_id == "ATP:0000163":  # file converted to text
-                        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                             detail=f"File already converted to text for {referenceMod.mod.abbreviation}, use UI if you really need to change the file status.")
         return True
 
@@ -446,6 +497,20 @@ def patch(db: Session, referencefile_id: int, request):
     return {"message": messageEnum.updated}
 
 
+def _page_provenance_files_of(db: Session, referencefile: ReferencefileModel) -> List[ReferencefileModel]:
+    """The page maps stored for a merged Markdown row: JSON rows of the matching
+    page-map class with the Markdown's display_name. Empty for any other row."""
+    page_map_class = PAGE_PROVENANCE_FILE_CLASS_FOR_MERGED.get(referencefile.file_class)
+    if page_map_class is None or referencefile.file_extension != "md":
+        return []
+    return db.query(ReferencefileModel).filter(
+        ReferencefileModel.reference_id == referencefile.reference_id,
+        ReferencefileModel.display_name == referencefile.display_name,
+        ReferencefileModel.file_class == page_map_class,
+        ReferencefileModel.file_extension == "json",
+    ).all()
+
+
 def destroy(db: Session, referencefile_id: int, mod_access: ModAccess):
     referencefile: ReferencefileModel = read_referencefile_db_obj(db, referencefile_id)
     reference_id = referencefile.reference_id
@@ -462,6 +527,11 @@ def destroy(db: Session, referencefile_id: int, mod_access: ModAccess):
         # circular import: embedding_file_crud imports this module.)
         from agr_literature_service.api.crud.embedding_file_crud import delete_embeddings_for_source
         delete_embeddings_for_source(db, referencefile.referencefile_id)
+        # PDFX's page map of a merged Markdown (SCRUM-6977) describes only that
+        # Markdown: it goes with it, so a later Markdown of the same name is never
+        # paired with it.
+        for page_map in _page_provenance_files_of(db, referencefile):
+            remove_from_s3_and_db(db, page_map)
         remove_from_s3_and_db(db, referencefile)
     elif mod_access != ModAccess.NO_ACCESS:
         for referencefile_mod in referencefile.referencefile_mods:
@@ -472,7 +542,7 @@ def destroy(db: Session, referencefile_id: int, mod_access: ModAccess):
                 if referencefile_mod.mod.abbreviation == MOD_ACCESS_ABBR[mod_access]:
                     destroy_mod_association(db, referencefile_mod.referencefile_mod_id)
     else:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail="You are not signed in. Please sign in to delete a file.")
 
     if file_class == 'main' and file_publication_status == 'final' and pdf_type == 'pdf':
@@ -491,7 +561,7 @@ def cleanup_wft_tet_tags_for_deleted_main_pdf(db: Session, reference_id, all_mod
         sql_query = text("""
         SELECT m.abbreviation
         FROM mod_corpus_association mca
-        JOIN mod m ON mca.mod_id = m.mod_id
+        JOIN mod m ON mca.mod_id = m.id
         WHERE mca.reference_id = :reference_id
         AND mca.corpus = TRUE
         """)
@@ -503,7 +573,7 @@ def cleanup_wft_tet_tags_for_deleted_main_pdf(db: Session, reference_id, all_mod
             delete_non_manual_tets(db, str(reference_id), mod_abbreviation)
             has_manual_tags = has_manual_tet(db, str(reference_id), mod_abbreviation)
             if has_manual_tags:
-                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                     detail="Curated topic and entity tags or automated tags generated from your MOD are associated with this reference. Please check with the curator who added these tags.")
 
 
@@ -574,8 +644,8 @@ def check_if_paper_in_corpus(db, reference_curie, mod_abbr):
     query = text("""
         SELECT mca.corpus
         FROM mod_corpus_association mca
-        JOIN reference r ON mca.reference_id = r.reference_id
-        JOIN mod m ON mca.mod_id = m.mod_id
+        JOIN reference r ON mca.reference_id = r.id
+        JOIN mod m ON mca.mod_id = m.id
         WHERE r.curie = :reference_curie
           AND m.abbreviation = :mod_abbr
     """)
@@ -583,12 +653,24 @@ def check_if_paper_in_corpus(db, reference_curie, mod_abbr):
     return bool(row and row[0])
 
 
-def file_upload(db: Session, metadata: dict, file: UploadFile, upload_if_already_converted: bool = False):  # pragma: no cover
+def file_upload(db: Session, metadata: dict, file: UploadFile, upload_if_already_converted: bool = False,
+                skip_post_upload_actions: bool = False):  # pragma: no cover
+    """skip_post_upload_actions: persist the file without cleanup_old_pdf_file or
+    transition_WFT_for_uploaded_file, so the upload neither prunes the
+    reference's other main PDFs nor queues text conversion. Per call, unlike
+    the process-wide _suppress_upload_guardrails, so the API can use it for one
+    request (archive uploads, SCRUM-6633) without affecting concurrent uploads.
+
+    A user_submitted file (data an author sent the MOD) is not the paper's text:
+    it always skips the post-upload actions, so it never moves the reference's
+    file-upload status, and an archive is stored whole, not unpacked.
+    """
+    is_user_submitted = metadata["file_class"] == USER_SUBMITTED_FILE_CLASS
     metadata["reference_curie"] = normalize_reference_curie(db, metadata["reference_curie"])
     if metadata["mod_abbreviation"]:
         inCorpus = check_if_paper_in_corpus(db, metadata["reference_curie"], metadata["mod_abbreviation"])
         if not inCorpus:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 detail=f"This paper ({metadata['reference_curie']}) is not in {metadata['mod_abbreviation']}.")
         # The one-off backfill (auxiliary metadata sidecars) suppresses this
         # guard: a downstream job in progress (entity extraction / classification)
@@ -596,7 +678,7 @@ def file_upload(db: Session, metadata: dict, file: UploadFile, upload_if_already
         if not _suppress_upload_guardrails:
             job_type = is_file_upload_blocked(db, metadata["reference_curie"], metadata["mod_abbreviation"])
             if job_type:
-                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                     detail=f"The {job_type} for reference {metadata['reference_curie']} is currently in progress. Please wait until the {job_type} process is complete before uploading any files for this paper.")
 
     if (
@@ -617,11 +699,11 @@ def file_upload(db: Session, metadata: dict, file: UploadFile, upload_if_already
                                                           text_conversion_process_atp_id,
                                                           metadata["mod_abbreviation"])
         if workflow_tag_atp_id == "ATP:0000163":  # file converted to text
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 detail="File already converted to text, use UI if you really need to replace the file.")
 
     created_referencefiles = []
-    if metadata["file_extension"] in ["tgz", "tar.gz"]:
+    if metadata["file_extension"] in ["tgz", "tar.gz"] and not is_user_submitted:
         temp_dir = tempfile.mkdtemp()
         file_tar = tarfile.open(fileobj=file.file)
         file_tar.extractall(temp_dir)
@@ -653,9 +735,10 @@ def file_upload(db: Session, metadata: dict, file: UploadFile, upload_if_already
     else:
         created_referencefiles.append(file_upload_single(db, metadata, file))
     mod_abbreviation = metadata["mod_abbreviation"] if "mod_abbreviation" in metadata else None
-    if _suppress_upload_guardrails:
-        # Auxiliary upload (e.g. figure-metadata sidecar): persist the file but
-        # do not move the reference's workflow status or prune its main PDFs.
+    if _suppress_upload_guardrails or skip_post_upload_actions or is_user_submitted:
+        # Auxiliary upload (e.g. figure-metadata sidecar), archive upload or
+        # user-submitted file: persist the file but do not move the reference's
+        # workflow status or prune its main PDFs.
         # transition_WFT_for_uploaded_file is normally the committing step, so
         # commit explicitly to guarantee the new referencefile is persisted.
         db.commit()
@@ -679,7 +762,7 @@ def transition_WFT_for_uploaded_file(db, reference_curie, mod_abbreviation, file
     if mod_abbreviation is None:
         rows = db.execute(text(f"SELECT m.abbreviation "
                                f"FROM mod m, mod_corpus_association mca "
-                               f"WHERE m.mod_id = mca.mod_id "
+                               f"WHERE m.id = mca.mod_id "
                                f"AND mca.reference_id = {ref.reference_id} "
                                f"AND mca.corpus is True")).mappings().fetchall()
         mods = {x['abbreviation'] for x in rows}
@@ -690,14 +773,9 @@ def transition_WFT_for_uploaded_file(db, reference_curie, mod_abbreviation, file
             curr_tag_atp_id = get_current_workflow_status(db, reference_curie,
                                                           file_upload_process_atp_id, mod)
             if change_file_status is False:
-                if curr_tag_atp_id is None:
-                    data = WorkflowTagSchemaPost(
-                        workflow_tag_id=wft_tag_atp_id,
-                        mod_abbreviation=mod,
-                        reference_curie=reference_curie
-                    )
-                    create_wft(db, data)
-                elif (curr_tag_atp_id != wft_tag_atp_id and curr_tag_atp_id != file_uploaded_tag_atp_id):
+                # without a file upload tag this is the paper's first state, through the file upload
+                # -> state row, so its actions (the text conversion gate) run too (SCRUM-6845)
+                if curr_tag_atp_id not in (wft_tag_atp_id, file_uploaded_tag_atp_id):
                     transition_to_workflow_status(db, reference_curie, mod, wft_tag_atp_id)
             else:
                 # this should not happen, but just in case
@@ -708,7 +786,7 @@ def transition_WFT_for_uploaded_file(db, reference_curie, mod_abbreviation, file
                 transition_to_workflow_status(db, reference_curie, mod, wft_tag_atp_id)
         except Exception as e:
             db.rollback()
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 detail=f"Transitioning file_upload WFT for reference_curie = {reference_curie}, mod={mod} failed. error={e}")
     db.commit()
 
@@ -760,7 +838,7 @@ def create_metadata(db: Session, request: ReferencefileSchemaPost):
 
     ref_obj = db.query(ReferenceModel).filter(ReferenceModel.curie == request.reference_curie).one_or_none()
     if ref_obj is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"Reference with curie {request.reference_curie} does not exist")
     del request_dict["reference_curie"]
     request_dict["reference_id"] = ref_obj.reference_id
@@ -768,7 +846,7 @@ def create_metadata(db: Session, request: ReferencefileSchemaPost):
     if mod_abbreviation is not None:
         mod = db.query(ModModel).filter(ModModel.abbreviation == mod_abbreviation).one_or_none()
         if mod is None:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 detail=f"Mod with abbreviation {request.mod_abbreviation} does not exist")
     del request_dict["mod_abbreviation"]
 
@@ -856,16 +934,20 @@ def file_upload_single(db: Session, metadata: dict, file: UploadFile):  # pragma
         ref_file_by_md5sum_count = db.query(ReferencefileModel).filter(ReferencefileModel.md5sum == md5sum).count()
         if ref_file_by_md5sum_count == 1:
             file.file.seek(0)
-            temp_file_name = metadata["display_name"] + "." + metadata["file_extension"] + ".gz"
-            with gzip.open(temp_file_name, 'wb') as f_out:
-                shutil.copyfileobj(file.file, f_out)
-            client = boto3.client('s3')
-            env_state = os.environ.get("ENV_STATE", "")
-            extra_args = {'StorageClass': 'GLACIER_IR'} if env_state == "prod" else {'StorageClass': 'STANDARD'}
-            with open(temp_file_name, 'rb') as gzipped_file:
-                upload_file_to_bucket(s3_client=client, file_obj=gzipped_file, bucket="agr-literature", folder=folder,
-                                      object_name=md5sum + ".gz", ExtraArgs=extra_args)
-            os.remove(temp_file_name)
+            # per-call temp dir: concurrent uploads of files with the same display name must not share a path
+            temp_dir = tempfile.mkdtemp()
+            try:
+                temp_file_name = os.path.join(temp_dir, md5sum + ".gz")
+                with gzip.open(temp_file_name, 'wb') as f_out:
+                    shutil.copyfileobj(file.file, f_out)
+                client = boto3.client('s3')
+                env_state = os.environ.get("ENV_STATE", "")
+                extra_args = {'StorageClass': 'GLACIER_IR'} if env_state == "prod" else {'StorageClass': 'STANDARD'}
+                with open(temp_file_name, 'rb') as gzipped_file:
+                    upload_file_to_bucket(s3_client=client, file_obj=gzipped_file, bucket="agr-literature",
+                                          folder=folder, object_name=md5sum + ".gz", ExtraArgs=extra_args)
+            finally:
+                cleanup_temp_dir(temp_dir)
     return referencefile_instance
 
 
@@ -889,26 +971,64 @@ def download_file(db: Session, referencefile_id: int, mod_access: ModAccess,  # 
         display_name = referencefile.display_name + "." + referencefile.file_extension
         folder = get_s3_folder_from_md5sum(md5sum)
         object_name = folder + "/" + md5sum + ".gz"
-        download_file_from_s3(md5sum + ".gz", bucketname="agr-literature", s3_file_location=object_name)
-        with gzip.open(md5sum + ".gz", 'rb') as f_in, open(display_name, 'wb') as f_out:
-            shutil.copyfileobj(f_in, f_out)
-        os.remove(md5sum + ".gz")
-        if use_in_api:
-            return FileResponse(path=display_name, filename=display_name, media_type="application/octet-stream",
-                                background=BackgroundTask(cleanup, display_name))
-        else:
-            with open(display_name, 'rb') as file:
-                file_content = file.read()
-            os.remove(display_name)
-            return file_content
+        # per-request temp dir: most main files share a display name (e.g. main_nxml.md), so a shared path lets
+        # concurrent downloads overwrite and delete each other's file while it is being served
+        temp_dir = tempfile.mkdtemp()
+        served_from_temp_dir = False
+        try:
+            gz_file_path = os.path.join(temp_dir, md5sum + ".gz")
+            file_path = os.path.join(temp_dir, display_name)
+            fetch_stored_file(gz_file_path, object_name, referencefile)
+            with gzip.open(gz_file_path, 'rb') as f_in, open(file_path, 'wb') as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            if use_in_api:
+                served_from_temp_dir = True
+                return FileResponse(path=file_path, filename=display_name, media_type="application/octet-stream",
+                                    background=BackgroundTask(cleanup_temp_dir, temp_dir))
+            with open(file_path, 'rb') as file:
+                return file.read()
+        finally:
+            if not served_from_temp_dir:
+                cleanup_temp_dir(temp_dir)
 
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                         detail="The current user does not have permissions to get the requested file url. "
                                "The associated paper is not available for free access.")
 
 
-def cleanup(file_path):
-    os.remove(file_path)
+def fetch_stored_file(gz_file_path: str, object_name: str, referencefile) -> None:
+    """Download a referencefile's stored (gzipped) object from S3 to gz_file_path.
+
+    SCRUM-6855: the result of download_file_from_s3 used to be ignored, so a failed
+    download went on to open a file that did not exist and ended as an unhandled
+    500. Now 404 when S3 has no such object, and 502 when S3 could not return it:
+    any other S3 client error (access denied, throttling), a connection error, or
+    a transfer that failed part way.
+    """
+    try:
+        downloaded = download_file_from_s3(gz_file_path, bucketname="agr-literature",
+                                           s3_file_location=object_name, only_missing_is_false=True)
+    except (BotoCoreError, ClientError, Boto3Error) as exc:
+        logger.error("S3 download error for referencefile %s (%s): %s",
+                     referencefile.referencefile_id, object_name, exc)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail=f"Could not retrieve the stored file for referencefile "
+                                   f"{referencefile.referencefile_id} from storage")
+    if downloaded is False or not os.path.exists(gz_file_path):
+        logger.error("Stored file missing in S3 for referencefile %s: %s",
+                     referencefile.referencefile_id, object_name)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"The stored file for referencefile {referencefile.referencefile_id} "
+                                   f"({referencefile.display_name}.{referencefile.file_extension}, "
+                                   f"md5sum {referencefile.md5sum}) was not found in storage")
+
+
+def cleanup_temp_dir(temp_dir):
+    shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+# the files a tarball left out because storage does not have them
+MISSING_FILES_HEADER = "X-Missing-Files"
 
 
 def download_additional_files_tarball(db: Session, reference_id, mod_access: ModAccess):
@@ -939,21 +1059,46 @@ def download_additional_files_tarball(db: Session, reference_id, mod_access: Mod
         )
     ).all()
 
-    tar_file_path = ref_curie.replace(":", "_") + "_additional_files.tar.gz"
-    os.makedirs("tarball_tmp", exist_ok=True)
-    with tarfile.open(tar_file_path, "w:gz") as tar:
-        for referencefile in all_referencefile_supp:
-            md5sum = referencefile.md5sum
-            folder = get_s3_folder_from_md5sum(md5sum)
-            object_name = folder + "/" + md5sum + ".gz"
-            tmp_file_gz_path = "tarball_tmp/" + referencefile.display_name + ".gz"
-            tmp_file_name = referencefile.display_name + "." + referencefile.file_extension
-            tmp_file_path = "tarball_tmp/" + tmp_file_name
-            download_file_from_s3(tmp_file_gz_path, "agr-literature", object_name)
-            with gzip.open(tmp_file_gz_path, 'rb') as f_in, open(tmp_file_path, 'wb') as f_out:
-                shutil.copyfileobj(f_in, f_out)
-            tar.add(tmp_file_path, arcname=tmp_file_name)
-            os.remove(tmp_file_path)
-    shutil.rmtree("tarball_tmp")
-    return FileResponse(path=tar_file_path, filename=tar_file_path, media_type="application/gzip",
-                        background=BackgroundTask(cleanup, tar_file_path))
+    tar_file_name = ref_curie.replace(":", "_") + "_additional_files.tar.gz"
+    # per-request temp dir so concurrent requests never share the tarball or its staging files
+    temp_dir = tempfile.mkdtemp()
+    try:
+        tar_file_path = os.path.join(temp_dir, tar_file_name)
+        staging_dir = os.path.join(temp_dir, "files")
+        os.makedirs(staging_dir)
+        missing = []
+        with tarfile.open(tar_file_path, "w:gz") as tar:
+            for referencefile in all_referencefile_supp:
+                md5sum = referencefile.md5sum
+                folder = get_s3_folder_from_md5sum(md5sum)
+                object_name = folder + "/" + md5sum + ".gz"
+                tmp_file_gz_path = os.path.join(staging_dir, md5sum + ".gz")
+                tmp_file_name = referencefile.display_name + "." + referencefile.file_extension
+                tmp_file_path = os.path.join(staging_dir, md5sum)
+                try:
+                    fetch_stored_file(tmp_file_gz_path, object_name, referencefile)
+                except HTTPException as exc:
+                    # SCRUM-6855: a supplement S3 does not have is left out (and
+                    # logged by fetch_stored_file) so the others still download;
+                    # S3 being unreachable (502) still fails the whole request.
+                    if exc.status_code != status.HTTP_404_NOT_FOUND:
+                        raise
+                    missing.append(tmp_file_name)
+                    continue
+                with gzip.open(tmp_file_gz_path, 'rb') as f_in, open(tmp_file_path, 'wb') as f_out:
+                    shutil.copyfileobj(f_in, f_out)
+                tar.add(tmp_file_path, arcname=tmp_file_name)
+                os.remove(tmp_file_gz_path)
+                os.remove(tmp_file_path)
+        if missing and len(missing) == len(all_referencefile_supp):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"None of the additional files of {ref_curie} were found in storage")
+    except BaseException:
+        cleanup_temp_dir(temp_dir)
+        raise
+    # SCRUM-6855 review: tell the client which files were left out, each name
+    # percent-encoded (a header is latin-1, a display name may not be) and
+    # comma-separated.
+    headers = {MISSING_FILES_HEADER: ", ".join(quote(name) for name in missing)} if missing else None
+    return FileResponse(path=tar_file_path, filename=tar_file_name, media_type="application/gzip",
+                        headers=headers, background=BackgroundTask(cleanup_temp_dir, temp_dir))
