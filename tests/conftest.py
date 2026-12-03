@@ -4,6 +4,7 @@ import pytest
 from sqlalchemy import event, text
 
 import agr_literature_service.api.resource_descriptor_cache as _rdc
+from agr_literature_service.api import user as _user
 from agr_literature_service.api.models import ModModel, WorkflowTransitionModel
 
 FILE_UPLOAD_PROCESS = "ATP:0000140"
@@ -43,3 +44,13 @@ def _file_upload_first_state_transitions_for_every_mod():
     event.listen(ModModel, "after_insert", _add_file_upload_first_state_transitions)
     yield
     event.remove(ModModel, "after_insert", _add_file_upload_first_state_transitions)
+
+
+@pytest.fixture(autouse=True)
+def _reset_api_request_flag():
+    """A test that calls set_global_user_from_cognito directly sets the API-request flag
+    (no agent created from a submitted created_by / updated_by) in the test thread's
+    context; reset it so the next test runs as a script would."""
+    token = _user._api_request.set(False)
+    yield
+    _user._api_request.reset(token)

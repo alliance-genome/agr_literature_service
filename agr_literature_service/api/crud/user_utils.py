@@ -5,6 +5,7 @@ from typing import List, Optional, Tuple
 from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import TextClause
 
 logger = logging.getLogger(__name__)
 
@@ -22,44 +23,38 @@ _WB_PERSON_RE = re.compile(r"^(?:WB:)?WBPerson(\d+)$", re.IGNORECASE)
 # Pure-SQL helpers (no ORM imports)
 # ----------------------------
 
-# An agent's label is its automation_username, or the curie of its person (the
-# legacy users.id); it is what created_by / updated_by hold in the API.
+# An agent's label is the curie of its person, or else its display_name (an
+# automation's name); it is what created_by / updated_by hold in the API. A person
+# is an agent (person.id = agent.id, SCRUM-6995).
 
 # 1) textual label match (case-insensitive)
 _SQL_MATCH_USERS_ID_TEXT = text(r"""
-SELECT COALESCE(a.automation_username, p.curie)
-FROM agent a
-LEFT JOIN person p ON p.id = a.person_id
-WHERE lower(a.automation_username) = lower(:identifier)
-   OR lower(p.curie) = lower(:identifier)
-ORDER BY a.id
+SELECT label FROM (
+    SELECT a.id, a.display_name AS label FROM agent a
+    WHERE a.agent_type = 'automation' AND lower(a.display_name) = lower(:identifier)
+    UNION ALL
+    SELECT p.id, p.curie FROM person p WHERE lower(p.curie) = lower(:identifier)
+) AS labelled
+ORDER BY id
 LIMIT 1
 """)
 
-# 2) email -> label
-_SQL_MATCH_EMAIL = text(r"""
-SELECT p.curie
-FROM agent a
-JOIN person p ON p.id = a.person_id
-JOIN person_email e ON e.person_id = p.id
-WHERE lower(e.email_address) = lower(:email)
-LIMIT 1
-""")
-
-# 3) name (display_name full or initials+last) -> label. The same name forms
-# also match persons with no agent yet (_SQL_PERSONS_BY_NAME); __PERSONS__ and
-# __LIMIT__ are filled in below.
-_NAME_MATCH_SQL = r"""
+# 2) name (display_name full or initials+last) -> person curies, at most 5, with
+# has_login (mod_roles set) and those first: see _preferred_persons
+_SQL_PERSONS_BY_NAME = text(r"""
 WITH parts AS (
   SELECT
     p.curie AS id,
-    p.display_name,
-    regexp_split_to_array(trim(p.display_name), '\s+') AS toks
-  __PERSONS__
+    p.mod_roles IS NOT NULL AS has_login,
+    a.display_name,
+    regexp_split_to_array(trim(a.display_name), '\s+') AS toks
+  FROM person p
+  JOIN agent a ON a.id = p.id
 ),
 name_forms AS (
   SELECT
     id,
+    has_login,
 
     -- Full name: lower THEN collapse spaces (preserve letters)
     regexp_replace(lower(display_name), '\s+', ' ', 'g') AS full_space_norm,
@@ -110,7 +105,7 @@ id_norm AS (
       '[^a-z0-9]', '', 'g'
     ) AS id_compact_norm
 )
-SELECT nf.id
+SELECT nf.id AS curie, nf.has_login
 FROM name_forms nf, id_norm i
 WHERE
       nf.full_space_norm = i.id_space_norm
@@ -118,19 +113,13 @@ WHERE
    OR concat(nf.initials_concat_norm, nf.last_norm) = i.id_compact_norm
    OR concat(nf.first_initial_norm, ' ', nf.last_norm) = i.id_alnum_norm
    OR concat(nf.first_initial_norm, nf.last_norm) = i.id_compact_norm
-__LIMIT__
-"""
-_SQL_MATCH_NAME = text(_NAME_MATCH_SQL
-                       .replace("__PERSONS__", "FROM agent a\n  JOIN person p ON p.id = a.person_id")
-                       .replace("__LIMIT__", "LIMIT 1"))
-# every person, agent or not, whose name matches: more than one is ambiguous
-_SQL_PERSONS_BY_NAME = text(_NAME_MATCH_SQL
-                            .replace("__PERSONS__", "FROM person p")
-                            .replace("__LIMIT__", "ORDER BY nf.id\nLIMIT 5"))
+ORDER BY NOT nf.has_login, nf.id
+LIMIT 5
+""")
 
 _SQL_AUTOMATION_AGENT = text(r"""
-SELECT id, automation_username FROM agent
-WHERE lower(automation_username) = lower(:label)
+SELECT id, display_name FROM agent
+WHERE agent_type = 'automation' AND lower(display_name) = lower(:label)
 ORDER BY id
 LIMIT 1
 """)
@@ -139,26 +128,30 @@ _SQL_PERSON_BY_CURIE = text(r"""
 SELECT curie FROM person WHERE lower(curie) = lower(:curie)
 """)
 
+# email -> person curies, at most 5, with has_login and those first: see _preferred_persons
 _SQL_PERSONS_BY_EMAIL = text(r"""
-SELECT DISTINCT p.curie
+SELECT DISTINCT p.curie, p.mod_roles IS NOT NULL AS has_login
 FROM person p
 JOIN person_email e ON e.person_id = p.id
 WHERE lower(e.email_address) = lower(:email)
-ORDER BY p.curie
+ORDER BY has_login DESC, p.curie
 LIMIT 5
 """)
 
-_SQL_PERSON_AGENT = text(r"""
-SELECT a.id FROM agent a JOIN person p ON p.id = a.person_id
-WHERE p.curie = :curie
-ORDER BY a.id
-LIMIT 1
-""")
 
-_SQL_INSERT_PERSON_AGENT = text(r"""
-INSERT INTO agent (person_id, automation_username)
-SELECT id, NULL FROM person WHERE curie = :curie
-RETURNING id
+def _preferred_persons(db: Session, sql: TextClause, params: dict) -> List[str]:
+    """Curies of the persons an email or name lookup matched, those with a login
+    (mod_roles set) only, when any has one. Every person is an agent since
+    SCRUM-6995, including the thousands of imported WB/SGD persons, so a
+    curator's email or name can also belong to an imported person; the curator
+    is the one meant. More than one curie left is ambiguous."""
+    rows = db.execute(sql, params).fetchall()
+    with_login = sorted({row.curie for row in rows if row.has_login})
+    return with_login or sorted({row.curie for row in rows})
+
+
+_SQL_PERSON_ID = text(r"""
+SELECT id FROM person WHERE curie = :curie
 """)
 
 # the person a (non-obsolete) person cross reference points at; the curie is unique among those
@@ -168,14 +161,6 @@ FROM person_cross_reference x
 JOIN person p ON p.id = x.person_id
 WHERE lower(x.curie) = lower(:curie) AND x.obsolete IS FALSE
 LIMIT 1
-""")
-
-# an automation agent standing in for a person becomes an agent of that person;
-# the records it created or updated then show the person's curie
-_SQL_CLAIM_PLACEHOLDER = text(r"""
-UPDATE agent
-SET person_id = (SELECT id FROM person WHERE curie = :curie), automation_username = NULL
-WHERE id = :agent_id
 """)
 
 
@@ -202,40 +187,46 @@ def person_for_identifier(db: Session, identifier: str) -> Optional[str]:
             or db.execute(_SQL_PERSON_BY_XREF, {"curie": ident}).scalar())
 
 
-def _resolve_wb_placeholder(db: Session, placeholder: str) -> str:
-    """Label for a WB person id that matches no person yet: its existing
-    placeholder automation agent (matched case-insensitively, so it is never
-    duplicated), else the bare id, which the audit listener creates."""
+def _resolve_wb_placeholder(db: Session, placeholder: str, identifier: str) -> str:
+    """Label for a WB person id that matches no person: its existing placeholder
+    automation agent (matched case-insensitively), which keeps its records until
+    claim_wb_placeholder merges it into the person. No new placeholder is made: the
+    WB persons are imported into ABC before the loads that name them (PR #1417
+    review), so a WB person id not in ABC is a 422."""
     existing = db.execute(_SQL_AUTOMATION_AGENT, {"label": placeholder}).fetchone()
     if existing:
-        return existing.automation_username
-    logger.warning(f"{placeholder} matches no person in ABC; recording it under a placeholder automation "
-                   "agent until the WB persons are imported")
-    return placeholder
+        return existing.display_name
+    raise HTTPException(
+        status_code=422,
+        detail=(f"Unknown person identifier: {identifier!r} matches no person in ABC; "
+                "the WB person must be imported first."),
+    )
 
 
 def map_to_user_id(identifier: str, db: Session) -> str:
     """
-    Resolve an external identifier to the label of an agent (automation name or person curie).
+    Resolve the created_by / updated_by an API client submitted to the label of an
+    EXISTING agent (a person's curie or an automation agent's name). No agent is
+    created from it (PR #1417 review): an identifier that names no agent is a 422.
 
     The kind of identifier is decided by its shape (SCRUM-6729):
       1) a person: an AGRKB person curie, a person cross reference curie
          (WB:WBPerson1, ORCID:..., SGD:Colleague_...) or a bare WBPerson id
-         -> the person's curie. A person with no agent gets one; a WB person's
-         placeholder automation agent becomes theirs (see _person_agent).
-      2) a WB person id that matches no person -> its placeholder automation
-         agent, reused case-insensitively; a new one only for a new id.
-      3) any other curie-shaped identifier -> 422: it can only be a person, and
-         it would otherwise become a fake automation agent.
+         -> the person's curie (a person is an agent, SCRUM-6995).
+      2) a WB person id that matches no person -> its existing placeholder
+         automation agent (merged into the person by claim_wb_placeholder once
+         the person is in ABC); 422 if there is none.
+      3) any other curie-shaped identifier -> 422.
       4) contains '@': the person with that email -> curie; 422 if none, or if
-         the email is shared and none of them has an agent.
-      5) an existing agent label (case-insensitive)
-      6) a person's display name (full or initials+last)
-      7) else echoed back: the audit listener creates an automation agent, as
-         a new script's name does.
+         the email is shared by more than one person (the persons with a login
+         win over the others, see _preferred_persons).
+      5) the name of an existing automation agent (case-insensitive).
+      6) else 422. A person's display name is not accepted: it can belong to any
+         of the many imported WB/SGD persons, so it is no proof of who they are.
 
-    Returns: the agent label (text)
-    Raises:  HTTPException(422) for an unknown person curie or email.
+    Returns: the agent label (text), "" for an empty identifier
+    Raises:  HTTPException(422) when the identifier names no agent, or an email
+             more than one person has.
     """
     if not identifier or not identifier.strip():
         return ""
@@ -243,15 +234,14 @@ def map_to_user_id(identifier: str, db: Session) -> str:
     ident = identifier.strip()
 
     # 1) a person, by AGRKB curie or cross reference
-    placeholder = wb_person_placeholder(ident)
     person = person_for_identifier(db, ident)
     if person:
-        _person_agent(db, person, placeholder=placeholder)
         return person
 
-    # 2) a WB person not in ABC yet
+    # 2) a WB person not in ABC
+    placeholder = wb_person_placeholder(ident)
     if placeholder:
-        return _resolve_wb_placeholder(db, placeholder)
+        return _resolve_wb_placeholder(db, placeholder, identifier)
 
     # 3) an unknown person curie
     if _CURIE_RE.match(ident):
@@ -263,10 +253,7 @@ def map_to_user_id(identifier: str, db: Session) -> str:
 
     # 4) email
     if "@" in ident:
-        users_id = db.execute(_SQL_MATCH_EMAIL, {"email": ident}).scalar_one_or_none()
-        if users_id:
-            return users_id
-        curies = list(db.execute(_SQL_PERSONS_BY_EMAIL, {"email": ident}).scalars())
+        curies = _preferred_persons(db, _SQL_PERSONS_BY_EMAIL, {"email": ident})
         if not curies:
             raise HTTPException(status_code=422, detail=f"Unknown email: {identifier!r}.")
         if len(curies) > 1:
@@ -275,29 +262,20 @@ def map_to_user_id(identifier: str, db: Session) -> str:
                 detail=(f"Email {identifier!r} belongs to more than one person ({', '.join(curies)}); "
                         "use the person's AGRKB curie."),
             )
-        _person_agent(db, curies[0])
         return curies[0]
 
-    # 5) textual users.id
-    users_id = db.execute(_SQL_MATCH_USERS_ID_TEXT, {"identifier": ident}).scalar_one_or_none()
-    if users_id:
-        return users_id
+    # 5) an existing automation agent
+    automation = db.execute(_SQL_AUTOMATION_AGENT, {"label": ident}).fetchone()
+    if automation:
+        return automation.display_name
 
-    # 6) name (full display_name or initials+last)
-    users_id = db.execute(_SQL_MATCH_NAME, {"id_raw": ident}).scalar_one_or_none()
-    if not users_id:
-        """
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"Unknown user identifier: {identifier!r}. "
-                "Expected users.id, an email address, a full display name, "
-                "or initials+last (e.g., 'G. D. Smith', 'G. Williams')."
-            ),
-        )
-        """
-        return ident
-    return users_id
+    # 6) nothing else names an agent
+    raise HTTPException(
+        status_code=422,
+        detail=(f"Unknown user identifier: {identifier!r}. Expected a person's AGRKB curie, "
+                "a person cross reference (e.g. WB:WBPerson1843), an email, or the name of an "
+                "existing automation agent."),
+    )
 
 
 def resolve_named_agent(identifier: str, db: Session, field: str = "updated_by") -> Tuple[int, str]:
@@ -306,11 +284,9 @@ def resolve_named_agent(identifier: str, db: Session, field: str = "updated_by")
     (SCRUM-6819) to (agent.id, label).
 
     Accepts an automation agent's name, or a person's curie (AGRKB ID), email
-    or display name (full, or initials+last). Unlike map_to_existing_user_id
-    the person need not have an agent yet -- most persons have never logged
-    in to ABC -- and one is created for them; unlike map_to_user_id nothing is
-    created for a name that matches no person, so a typo cannot record the
-    change under a made-up name.
+    or display name (full, or initials+last); a person is an agent (SCRUM-6995).
+    Unlike map_to_user_id nothing is created for a name that matches no person,
+    so a typo cannot record the change under a made-up name.
 
     Raises HTTPException(422) when the identifier is empty, matches no one, or
     (an email or a name) matches more than one person. ``field`` is the request
@@ -327,19 +303,19 @@ def resolve_named_agent(identifier: str, db: Session, field: str = "updated_by")
     # their placeholder automation agent (SCRUM-6729)
     curie = person_for_identifier(db, ident)
     if curie:
-        return _person_agent(db, curie, placeholder=wb_person_placeholder(ident)), curie
+        return _person_agent(db, curie), curie
 
     automation = db.execute(_SQL_AUTOMATION_AGENT, {"label": ident}).fetchone()
     if automation:
-        return automation.id, automation.automation_username
+        return automation.id, automation.display_name
 
     curies: List[str] = []
     if _CURIE_RE.match(ident):
         pass  # an unknown person curie or cross reference
     elif "@" in ident:
-        curies = list(db.execute(_SQL_PERSONS_BY_EMAIL, {"email": ident}).scalars())
+        curies = _preferred_persons(db, _SQL_PERSONS_BY_EMAIL, {"email": ident})
     else:
-        curies = list(db.execute(_SQL_PERSONS_BY_NAME, {"id_raw": ident}).scalars())
+        curies = _preferred_persons(db, _SQL_PERSONS_BY_NAME, {"id_raw": ident})
     if not curies:
         raise HTTPException(
             status_code=422,
@@ -360,8 +336,7 @@ def resolve_named_person(identifier: str, db: Session, field: str = "created_by"
     Resolve the curator a verdict is recorded for (SCRUM-6853) to (agent.id,
     person curie). Stricter than resolve_named_agent: only a person's AGRKB ID
     or email is accepted, never an automation agent (default_user, a pipeline)
-    and never a display name, which can match the wrong person. A person who
-    has no agent yet gets one.
+    and never a display name, which can match the wrong person.
 
     Raises HTTPException(422) when the identifier names no person, an
     automation agent, or (an email) more than one person.
@@ -373,7 +348,7 @@ def resolve_named_person(identifier: str, db: Session, field: str = "created_by"
     if curie:
         return _person_agent(db, curie), curie
     if "@" in ident:
-        curies = list(db.execute(_SQL_PERSONS_BY_EMAIL, {"email": ident}).scalars())
+        curies = _preferred_persons(db, _SQL_PERSONS_BY_EMAIL, {"email": ident})
         if len(curies) == 1:
             return _person_agent(db, curies[0]), curies[0]
         if len(curies) > 1:
@@ -390,66 +365,36 @@ def resolve_named_person(identifier: str, db: Session, field: str = "created_by"
 
 
 def claim_wb_placeholder(db: Session, placeholder: str) -> Optional[str]:
-    """Hand a WB placeholder automation agent to its person if ABC now has them
-    (a WB:WBPerson... cross reference); returns the person's curie, or None
-    when the person is not in ABC yet. Not committed."""
+    """Merge a WB placeholder automation agent (WBPerson1843) into its person if ABC
+    now has them (a WB:WBPerson... cross reference): the records it created or updated
+    then show the person's curie, and the placeholder agent is gone (SCRUM-6995).
+    Returns the person's curie, or None when the person is not in ABC yet. Rewrites
+    every audited table (see merge_agent_into): for scripts, not API requests. Not
+    committed."""
+    from agr_literature_service.api.crud.agent_crud import merge_agent_into
+
     person = person_for_identifier(db, placeholder)
-    if person:
-        _person_agent(db, person, placeholder=wb_person_placeholder(placeholder))
+    if person is None:
+        return None
+    canonical = wb_person_placeholder(placeholder)
+    agent = db.execute(_SQL_AUTOMATION_AGENT, {"label": canonical}).fetchone() if canonical else None
+    if agent is not None:
+        counts = merge_agent_into(db, agent.id, _person_agent(db, person))
+        logger.info(f"placeholder agent {agent.id} ({agent.display_name}) merged into person {person}: {counts}")
     return person
 
 
-def _placeholder_agent_id(db: Session, placeholder: Optional[str]) -> Optional[int]:
-    if placeholder is None:
-        return None
-    row = db.execute(_SQL_AUTOMATION_AGENT, {"label": placeholder}).fetchone()
-    return row.id if row else None
-
-
-def _person_agent(db: Session, curie: str, placeholder: Optional[str] = None) -> int:
-    """agent.id of the person, creating their agent if they have none. A
-    transaction-scoped advisory lock on the curie keeps two concurrent
-    requests from creating two agents for the same person.
-
-    placeholder is the name of the automation agent that stood in for a WB
-    person before they were in ABC (WBPerson1843). If it exists it is claimed
-    for the person (person_id set, name cleared), so its records show the
-    person and no agent is created: it becomes the person's agent, or, when
-    the person already has one, a second agent of the same person
-    (SCRUM-6729). Only agent rows change, never the records."""
-    agent_id = db.execute(_SQL_PERSON_AGENT, {"curie": curie}).scalar()
-    if agent_id is not None and _placeholder_agent_id(db, placeholder) is None:
-        return agent_id
-    db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": f"person_agent:{curie}"})
-    agent_id = db.execute(_SQL_PERSON_AGENT, {"curie": curie}).scalar()
-    placeholder_id = _placeholder_agent_id(db, placeholder)
-    if placeholder_id is not None:
-        db.execute(_SQL_CLAIM_PLACEHOLDER, {"curie": curie, "agent_id": placeholder_id})
-        logger.info(f"agent {placeholder_id} ({placeholder}) now belongs to person {curie}")
-        if agent_id is None:
-            agent_id = placeholder_id
-    if agent_id is None:
-        agent_id = db.execute(_SQL_INSERT_PERSON_AGENT, {"curie": curie}).scalar()
-    return agent_id
+def _person_agent(db: Session, curie: str) -> int:
+    """agent.id of the person with this curie: the person's own id (SCRUM-6995)."""
+    return db.execute(_SQL_PERSON_ID, {"curie": curie}).scalar_one()
 
 
 def map_to_existing_user_id(identifier: str, db: Session) -> Optional[str]:
     """
-    Like map_to_user_id, but returns None when the identifier does not resolve
-    to an EXISTING users row.
-
-    map_to_user_id deliberately echoes unknown identifiers back so admin-token
-    loads can auto-create their users rows (see audited_model auto-create).
-    Callers that must NOT mint users from caller-supplied audit fields -- e.g.
-    PATCH created_by/updated_by, where the UI used to send its auth token's
-    Cognito sub (SCRUM-6459) -- use this and drop the field when it returns
-    None, letting the audited-model listener stamp the authenticated user.
-
-    Unlike map_to_user_id, an unknown EMAIL or person curie also returns None
-    here (there it raises 422) -- all no-match outcomes look the same to a
-    caller of this helper. A real person named by curie, cross reference or
-    email does get an agent if they have none: that is the person, not a
-    made-up user.
+    Like map_to_user_id, but returns None instead of raising a 422 when the
+    identifier names no agent. For PATCH created_by/updated_by, where the UI used
+    to send its auth token's Cognito sub (SCRUM-6459): the caller drops the field
+    and the audited-model listener stamps the authenticated user.
     """
     try:
         mapped = map_to_user_id(identifier, db)

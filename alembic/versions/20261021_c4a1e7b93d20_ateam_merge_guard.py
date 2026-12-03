@@ -1,7 +1,7 @@
 """ateam_merge: refuse to run on a database without the A-team tables
 
 Revision ID: c4a1e7b93d20
-Revises: 9c40d77181c9
+Revises: 8a73f0666768
 Create Date: 2026-10-21 12:00:00.000000
 
 SCRUM-6720: step 2 of the shared database with the A-team persistent store. Its revisions live
@@ -12,7 +12,8 @@ ateam_reference):
   alembic -x db_url=postgresql://.../literature_ateam_merge_test upgrade head
 
 It follows main's head, re-pointed whenever main is merged in: 039dbc7de1ef (SCRUM-6761, id columns
-to bigint) on 2026-10-22, now 9c40d77181c9 (SCRUM-6729 person xref index) on 2026-11-28.
+to bigint) on 2026-10-22, 9c40d77181c9 (SCRUM-6729 person xref index) on 2026-11-28, now
+8a73f0666768 (SCRUM-6995 agent/person inheritance) on 2026-12-03.
 
 This first revision changes nothing. It stops the chain on a database that lacks the A-team
 tables the later revisions need, so the ateam_merge revisions cannot be applied to a plain ABC
@@ -23,7 +24,7 @@ from sqlalchemy import text
 
 # revision identifiers, used by Alembic.
 revision = 'c4a1e7b93d20'
-down_revision = '9c40d77181c9'
+down_revision = '8a73f0666768'
 branch_labels = None
 depends_on = None
 

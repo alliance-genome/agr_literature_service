@@ -1,11 +1,14 @@
 """The SCRUM-6753 backfill picks references with a PMC supplement PDF and no
-PMC main file; a MOD's own main PDF does not exclude a reference."""
+PMC main file; a MOD's own main PDF does not exclude a reference. Only rows a
+curator last edited are skipped (SCRUM-7045)."""
 import importlib.util
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import MagicMock, patch
 
-from agr_literature_service.api.models import CrossReferenceModel, ModModel, ReferenceModel, \
+from agr_literature_service.api.models import CrossReferenceModel, ModModel, PersonModel, ReferenceModel, \
     ReferencefileModAssociationModel, ReferencefileModel
+from agr_literature_service.api.user import set_global_user_id
 from ...fixtures import db  # noqa
 
 # ticket-prefixed file name, so load it by path (see test_reclassify_htp_supplements)
@@ -21,6 +24,11 @@ cast(Any, _spec.loader).exec_module(mark_article_plus_supplement_main)
 
 get_candidates = cast(Any, mark_article_plus_supplement_main).get_candidates
 get_article_xml = cast(Any, mark_article_plus_supplement_main).get_article_xml
+edited_by_curator = cast(Any, mark_article_plus_supplement_main).edited_by_curator
+fetch_article_pdf_root = cast(Any, mark_article_plus_supplement_main).fetch_article_pdf_root
+
+ARTICLE_XML = ('<article><supplementary-material id="mmc6"><caption><p>Document S2. Article plus Supplemental '
+               'Information</p></caption><media xlink:href="mmc6.pdf"/></supplementary-material></article>')
 
 
 def _reference(db, n):  # noqa
@@ -88,3 +96,46 @@ def test_article_xml(db):  # noqa
     db.commit()
 
     assert [row.referencefile_id for row in get_article_xml(db, reference_id, "PMC995")] == [article]
+
+
+def test_only_a_curator_edit_is_skipped(db):  # noqa
+    # SGD's 2022 PMC load: an automation, not a curator, so the row is fixed (SCRUM-7045)
+    set_global_user_id(db, "load_sgd_PMC_OA_metadata")
+    reference_id = _reference(db, 6)
+    row = db.get(ReferencefileModel, _file(db, reference_id, "mmc4", "supplement"))
+    db.commit()
+    assert row.updated_by == "load_sgd_PMC_OA_metadata"
+    assert edited_by_curator(db, row) is False
+
+    # a person is itself an agent (SCRUM-6995)
+    person = db.query(PersonModel).filter(PersonModel.curie == "AGRKB:APS-CURATOR").one_or_none()
+    if person is None:
+        person = PersonModel(display_name="A Curator", curie="AGRKB:APS-CURATOR")
+        db.add(person)
+        db.flush()
+    row.updated_by_id = person.id
+    db.commit()
+    assert edited_by_curator(db, row) is True
+
+
+def _response(status_code, text=""):
+    response = MagicMock(status_code=status_code, text=text)
+    if status_code >= 400:
+        response.raise_for_status.side_effect = mark_article_plus_supplement_main.requests.HTTPError(str(status_code))
+    return response
+
+
+def test_ncbi_xml_when_europe_pmc_fails():
+    # Europe PMC answers 500 for PMC7846277 (SCRUM-7045); NCBI has the article
+    session = MagicMock()
+    session.get.side_effect = [_response(500)] * 3 + [_response(200, ARTICLE_XML)]
+    with patch.object(mark_article_plus_supplement_main.time, "sleep"):
+        assert fetch_article_pdf_root(session, "PMC7846277") == "mmc6"
+    assert "db=pmc&id=7846277" in session.get.call_args.args[0]
+
+
+def test_europe_pmc_xml_is_used_when_it_has_the_supplements():
+    session = MagicMock()
+    session.get.return_value = _response(200, ARTICLE_XML)
+    assert fetch_article_pdf_root(session, "PMC9380774") == "mmc6"
+    assert session.get.call_count == 1

@@ -13,7 +13,7 @@ from agr_literature_service.api.crud.ateam_db_helpers import \
     map_curies_to_names, search_ancestors_or_descendants
 from agr_literature_service.api.models import TagSourceModel, \
     ReferenceModel, ModModel, TopicEntityTagModel
-from agr_literature_service.api.user import add_user_if_not_exists
+from agr_literature_service.api.crud.user_utils import map_to_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -89,10 +89,12 @@ def get_mod_id_from_mod_abbreviation(db: Session, mod_abbreviation: str):
 
 
 def add_audited_object_users_if_not_exist(db: Session, audited_obj: Dict):
-    if "created_by" in audited_obj and audited_obj["created_by"]:
-        add_user_if_not_exists(db, audited_obj["created_by"])
-    if "updated_by" in audited_obj and audited_obj["updated_by"]:
-        add_user_if_not_exists(db, audited_obj["updated_by"])
+    """Resolve the created_by / updated_by an API client submitted to existing agents'
+    labels, in place: a 422 for one that names no agent (map_to_user_id); none is
+    created (PR #1417 review)."""
+    for field in ("created_by", "updated_by"):
+        if audited_obj.get(field):
+            audited_obj[field] = map_to_user_id(audited_obj[field], db)
 
 
 def add_source_obj_to_db_session(db: Session, source: Dict):
@@ -433,7 +435,7 @@ def has_manual_tet(db: Session, curie_or_reference_id: str, mod_abbreviation: st
 
 def get_user_display_name_map(db: Session, user_ids: Set[str]) -> Dict[str, str]:
     """
-    Return a mapping of agent label (person curie) -> person.display_name for person-backed agents.
+    Return a mapping of agent label (person curie) -> the person's display_name (on agent).
     """
     id_to_display_name: Dict[str, str] = {}
     if not user_ids:
@@ -447,9 +449,9 @@ def get_user_display_name_map(db: Session, user_ids: Set[str]) -> Dict[str, str]
     params = {f"uid{i}": ids_list[i] for i in range(len(ids_list))}
 
     sql = text(f"""
-        SELECT p.curie AS user_id, p.display_name
+        SELECT p.curie AS user_id, u.display_name
         FROM agent u
-        JOIN person p ON p.id = u.person_id
+        JOIN person p ON p.id = u.id
         WHERE p.curie IN ({placeholders})
     """)
     for row in db.execute(sql, params).mappings().fetchall():
