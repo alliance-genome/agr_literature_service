@@ -119,14 +119,21 @@ def test_anything_more_than_a_sequence_record_is_held_back(db, populate_test_mod
     db.add(WorkflowTagModel(reference_id=other_tag, mod_id=_mod_id(db, "FB"), workflow_tag_id="ATP:0000134"))
     shared = _record(db, 7, mrt)
     sharing = _record(db, 8, None, citation=db.get(CitationModel, db.get(ReferenceModel, shared).citation_id))
+    # mod_id is nullable on both tables: a row with no MOD must still hold its reference back
+    tag_without_mod = _record(db, 9, mrt)
+    db.add(WorkflowTagModel(reference_id=tag_without_mod, mod_id=None, workflow_tag_id="ATP:0000141"))
+    corpus_without_mod = _record(db, 10, mrt)
+    db.add(ModCorpusAssociationModel(reference_id=corpus_without_mod, mod_id=None, corpus=False,
+                                     mod_corpus_sort_source="dqm_files"))
     db.commit()
 
     result = script.run(db, [], apply=True, record_obsolete=True, out_dir=str(tmp_path), pause_seconds=0)
 
-    assert result == {"candidates": 7, "held": 6, "deleted": 1, "failed": 0}
+    assert result == {"candidates": 9, "held": 8, "deleted": 1, "failed": 0}
     db.expire_all()
     assert db.get(ReferenceModel, clean) is None
-    for rid in (other_mod, in_corpus, with_pmid, live_fbrf, other_tag, shared, sharing):
+    for rid in (other_mod, in_corpus, with_pmid, live_fbrf, other_tag, shared, sharing,
+                tag_without_mod, corpus_without_mod):
         assert db.get(ReferenceModel, rid) is not None
     held = {line.split("\t")[0]: line.split("\t")[2]
             for line in (tmp_path / "SCRUM-7037_held_local.tsv").read_text().splitlines()}
@@ -137,6 +144,8 @@ def test_anything_more_than_a_sequence_record_is_held_back(db, populate_test_mod
         "AGRKB:SCRUM7037-5": "a cross reference other than an obsolete FB one",
         "AGRKB:SCRUM7037-6": "a workflow tag other than FB file needed",
         "AGRKB:SCRUM7037-7": "a citation shared with another reference",
+        "AGRKB:SCRUM7037-9": "a workflow tag other than FB file needed",
+        "AGRKB:SCRUM7037-10": "another MOD's corpus association, or FB corpus not false",
     }
 
 

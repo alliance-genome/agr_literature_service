@@ -73,20 +73,24 @@ LOAD_FOR_DELETE = [
 ]
 
 # (reason, SQL returning the reference ids among :ids that have it)
+# workflow_tag.mod_id and mod_corpus_association.mod_id are nullable: LEFT JOIN so a
+# row with no MOD still holds its reference back.
 HOLD_CHECKS = [
     ("another MOD's reference type",
      "SELECT DISTINCT rmr.reference_id FROM reference_mod_referencetype rmr "
      "JOIN mod_referencetype mrt ON mrt.id = rmr.mod_referencetype_id JOIN mod m ON m.id = mrt.mod_id "
      "WHERE rmr.reference_id = ANY(:ids) AND m.abbreviation <> :mod"),
     ("another MOD's corpus association, or FB corpus not false",
-     "SELECT DISTINCT mca.reference_id FROM mod_corpus_association mca JOIN mod m ON m.id = mca.mod_id "
-     "WHERE mca.reference_id = ANY(:ids) AND (m.abbreviation <> :mod OR mca.corpus IS DISTINCT FROM FALSE)"),
+     "SELECT DISTINCT mca.reference_id FROM mod_corpus_association mca LEFT JOIN mod m ON m.id = mca.mod_id "
+     "WHERE mca.reference_id = ANY(:ids) "
+     "AND (m.abbreviation IS DISTINCT FROM :mod OR mca.corpus IS DISTINCT FROM FALSE)"),
     ("a cross reference other than an obsolete FB one",
      "SELECT DISTINCT reference_id FROM cross_reference "
      "WHERE reference_id = ANY(:ids) AND (curie_prefix <> :mod OR NOT obsolete)"),
     ("a workflow tag other than FB file needed",
-     "SELECT DISTINCT w.reference_id FROM workflow_tag w JOIN mod m ON m.id = w.mod_id "
-     "WHERE w.reference_id = ANY(:ids) AND (m.abbreviation <> :mod OR w.workflow_tag_id <> :file_needed)"),
+     "SELECT DISTINCT w.reference_id FROM workflow_tag w LEFT JOIN mod m ON m.id = w.mod_id "
+     "WHERE w.reference_id = ANY(:ids) "
+     "AND (m.abbreviation IS DISTINCT FROM :mod OR w.workflow_tag_id <> :file_needed)"),
     ("files", "SELECT DISTINCT reference_id FROM referencefile WHERE reference_id = ANY(:ids)"),
     ("topic or entity tags", "SELECT DISTINCT reference_id FROM topic_entity_tag WHERE reference_id = ANY(:ids)"),
     ("curation status", "SELECT DISTINCT reference_id FROM curation_status WHERE reference_id = ANY(:ids)"),
