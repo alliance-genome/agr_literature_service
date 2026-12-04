@@ -4,8 +4,15 @@ Comprehensive backfill script for file upload workflow tags.
 This script ensures all papers have the correct file upload workflow status:
 - Papers with main PDF uploaded by a specific MOD → "file uploaded" for that MOD only
 - Papers with main PDF uploaded from PMC (mod_id is NULL) → "file uploaded" for all associated MODs
-- Papers with other files but no main PDF → "file upload in progress"
+- Papers with other files for a MOD but no main PDF → "file upload in progress" for that MOD
+  (a file with no MOD, from PMC, counts for every MOD)
 - Papers with no files → "file needed" (or leave unchanged if already set)
+
+SCRUM-7044: the "in progress" step used to count a file from any MOD, so one MOD's
+supplement put every other corpus MOD at "file upload in progress" (the run of
+2026-04-20 did this, e.g. FB on AGRKB:101000000610408 and ZFIN on
+AGRKB:101000001052735). Files now count only for their own MOD, and the queries
+use the renamed id columns (referencefile.id, mod.id).
 
 Uses workflow transitions so downstream transitions (like "text conversion needed") are
 automatically triggered.
@@ -50,7 +57,7 @@ def backfill_file_upload_workflow(dry_run: bool = False):  # pragma: no cover
     logger.info("=" * 60)
 
     # Get all MOD info
-    mod_rows = db.execute(text("SELECT mod_id, abbreviation FROM mod")).fetchall()
+    mod_rows = db.execute(text("SELECT id, abbreviation FROM mod")).fetchall()
     mod_id_to_abbr = {row[0]: row[1] for row in mod_rows}
     mod_abbr_to_id = {row[1]: row[0] for row in mod_rows}
 
@@ -63,10 +70,10 @@ def backfill_file_upload_workflow(dry_run: bool = False):  # pragma: no cover
     logger.info("Loading file upload status for all references...")
     (refs_with_main_pdf_by_mod,
      refs_with_main_pdf_from_pmc,
-     refs_with_files_no_main_pdf) = get_file_upload_status(db)
+     file_mod_ids_by_ref) = get_file_upload_status(db)
     logger.info(f"References with main PDF by MOD: {sum(len(v) for v in refs_with_main_pdf_by_mod.values())}")
     logger.info(f"References with main PDF from PMC: {len(refs_with_main_pdf_from_pmc)}")
-    logger.info(f"References with files but no main PDF: {len(refs_with_files_no_main_pdf)}")
+    logger.info(f"References with any file: {len(file_mod_ids_by_ref)}")
 
     # Get MOD corpus associations
     logger.info("Loading MOD corpus associations...")
@@ -80,7 +87,7 @@ def backfill_file_upload_workflow(dry_run: bool = False):  # pragma: no cover
     process_pmc_main_pdfs(db, refs_with_main_pdf_from_pmc, mod_abbr_to_id,
                           ref_to_mods, current_wft, dry_run)
 
-    process_files_without_main_pdf(db, refs_with_files_no_main_pdf, refs_with_main_pdf_from_pmc,
+    process_files_without_main_pdf(db, file_mod_ids_by_ref, refs_with_main_pdf_from_pmc,
                                    refs_with_main_pdf_by_mod, mod_abbr_to_id, ref_to_mods,
                                    current_wft, dry_run)
 
@@ -173,34 +180,35 @@ def process_pmc_main_pdfs(db, refs_with_main_pdf_from_pmc: Set[int],
     logger.info(f"PMC main PDF: {transition_count} transitions, {error_count} errors")
 
 
-def process_files_without_main_pdf(db, refs_with_files_no_main_pdf: Set[int],
+def has_file_for_mod(file_mod_ids: Set[Optional[int]], mod_id: int) -> bool:
+    """Whether a reference whose files belong to file_mod_ids has a file for the MOD;
+    a file with no MOD (None, from PMC) counts for every MOD."""
+    return None in file_mod_ids or mod_id in file_mod_ids
+
+
+def process_files_without_main_pdf(db, file_mod_ids_by_ref: Dict[int, Set[Optional[int]]],
                                    refs_with_main_pdf_from_pmc: Set[int],
                                    refs_with_main_pdf_by_mod: Dict[int, Set[int]],
                                    mod_abbr_to_id: Dict[str, int],
                                    ref_to_mods: Dict[int, Set[str]],
                                    current_wft: Dict[Tuple[int, int], str],
                                    dry_run: bool):  # pragma: no cover
-    """Process references with files but no main PDF → file upload in progress."""
+    """Each corpus MOD that has a file on the reference but no main PDF → file upload in progress."""
     logger.info("\n" + "=" * 60)
     logger.info("Processing references with files but no main PDF...")
     transition_count = 0
     error_count = 0
 
-    # Build set of all references with main PDF
-    all_refs_with_main_pdf = refs_with_main_pdf_from_pmc.copy()
-    for mod_refs in refs_with_main_pdf_by_mod.values():
-        all_refs_with_main_pdf.update(mod_refs)
-
-    for ref_id in refs_with_files_no_main_pdf:
-        if ref_id in all_refs_with_main_pdf:
-            continue
-
-        if ref_id not in ref_to_mods:
+    for ref_id, file_mod_ids in file_mod_ids_by_ref.items():
+        if ref_id in refs_with_main_pdf_from_pmc or ref_id not in ref_to_mods:
             continue
 
         for mod_abbr in ref_to_mods[ref_id]:
             mod_id = mod_abbr_to_id.get(mod_abbr)
             if not mod_id:
+                continue
+            # another MOD's file, or another MOD's main PDF, says nothing about this MOD
+            if not has_file_for_mod(file_mod_ids, mod_id) or ref_id in refs_with_main_pdf_by_mod.get(mod_id, set()):
                 continue
 
             current_tag = current_wft.get((ref_id, mod_id))
@@ -270,7 +278,7 @@ def get_current_file_upload_wfts(db) -> Dict[Tuple[int, int], str]:  # pragma: n
     return {(row[0], row[1]): row[2] for row in rows}
 
 
-def get_file_upload_status(db) -> Tuple[Dict[int, Set[int]], Set[int], Set[int]]:  # pragma: no cover
+def get_file_upload_status(db) -> Tuple[Dict[int, Set[int]], Set[int], Dict[int, Set[Optional[int]]]]:  # pragma: no cover
     """
     Get file upload status for all references.
 
@@ -278,18 +286,18 @@ def get_file_upload_status(db) -> Tuple[Dict[int, Set[int]], Set[int], Set[int]]
         Tuple of:
         - refs_with_main_pdf_by_mod: Dict[mod_id, Set[reference_id]] for MOD-specific uploads
         - refs_with_main_pdf_from_pmc: Set[reference_id] for PMC uploads (mod_id is NULL)
-        - refs_with_files_no_main_pdf: Set[reference_id] with files but no main PDF
+        - file_mod_ids_by_ref: Dict[reference_id, Set[mod_id]] of every file's MOD (None for PMC)
     """
     rows = db.execute(text("""
         SELECT rf.reference_id, rfm.mod_id,
                rf.file_class, rf.file_publication_status, rf.pdf_type, rf.file_extension
         FROM referencefile rf
-        JOIN referencefile_mod rfm ON rf.referencefile_id = rfm.referencefile_id
+        JOIN referencefile_mod rfm ON rf.id = rfm.referencefile_id
     """)).fetchall()
 
     refs_with_main_pdf_by_mod: Dict[int, Set[int]] = {}
     refs_with_main_pdf_from_pmc: Set[int] = set()
-    refs_with_any_file: Set[int] = set()
+    file_mod_ids_by_ref: Dict[int, Set[Optional[int]]] = {}
 
     for row in rows:
         ref_id = row[0]
@@ -299,7 +307,7 @@ def get_file_upload_status(db) -> Tuple[Dict[int, Set[int]], Set[int], Set[int]]
         pdf_type = row[4]
         file_ext = row[5]
 
-        refs_with_any_file.add(ref_id)
+        file_mod_ids_by_ref.setdefault(ref_id, set()).add(mod_id)
 
         # Check if this is a main PDF (final, pdf extension, main class)
         is_main_pdf = (file_class == 'main'
@@ -315,14 +323,7 @@ def get_file_upload_status(db) -> Tuple[Dict[int, Set[int]], Set[int], Set[int]]
                     refs_with_main_pdf_by_mod[mod_id] = set()
                 refs_with_main_pdf_by_mod[mod_id].add(ref_id)
 
-    # References with files but no main PDF
-    all_refs_with_main_pdf = refs_with_main_pdf_from_pmc.copy()
-    for mod_refs in refs_with_main_pdf_by_mod.values():
-        all_refs_with_main_pdf.update(mod_refs)
-
-    refs_with_files_no_main_pdf = refs_with_any_file - all_refs_with_main_pdf
-
-    return refs_with_main_pdf_by_mod, refs_with_main_pdf_from_pmc, refs_with_files_no_main_pdf
+    return refs_with_main_pdf_by_mod, refs_with_main_pdf_from_pmc, file_mod_ids_by_ref
 
 
 def get_mod_corpus_associations(db) -> Dict[int, Set[str]]:  # pragma: no cover
@@ -335,7 +336,7 @@ def get_mod_corpus_associations(db) -> Dict[int, Set[str]]:  # pragma: no cover
     rows = db.execute(text("""
         SELECT mca.reference_id, m.abbreviation
         FROM mod_corpus_association mca
-        JOIN mod m ON mca.mod_id = m.mod_id
+        JOIN mod m ON mca.mod_id = m.id
         WHERE mca.corpus = TRUE
     """)).fetchall()
 
