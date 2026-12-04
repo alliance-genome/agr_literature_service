@@ -69,7 +69,7 @@ def _classifier_source(db, mod):  # noqa
 def _tag(db, ref, source, negated=True, topic=GENETIC_DATA):  # noqa
     tag = TopicEntityTagModel(reference_id=ref.reference_id, topic=topic, tag_source_id=source.tag_source_id,
                               negated=negated, data_novelty=tet_crud.CURATOR_VALIDATION_DATA_NOVELTY,
-                              data_context=tet_crud.CURATOR_VALIDATION_DATA_CONTEXT)
+                              data_context=tet_crud.curator_validation_data_context(source.data_provider))
     db.add(tag)
     db.flush()
     db.refresh(tag, ['tag_source'])
