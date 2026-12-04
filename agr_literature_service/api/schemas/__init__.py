@@ -172,6 +172,7 @@ from .person_note_schemas import (
     PersonNoteSchemaShow, PersonNoteSchemaRelated
 )
 from .person_schemas import PersonSchemaPost, PersonSchemaCreate, PersonSchemaUpdate, PersonSchemaShow
+from .person_schemas import AuthorCandidatesRequest, CandidateShow, AuthorCandidatesShow
 from .person_setting_schemas import (
     PersonSettingSchemaCreate,
     PersonSettingSchemaUpdate,
