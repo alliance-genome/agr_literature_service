@@ -3065,10 +3065,12 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
     """Write path for the grid's Validation column (SCRUM-6242 increment 5).
 
     ``data_context`` is the verdict's data context (SCRUM-6815), which the curator
-    may pick in the grid's validation popup; by default the MOD's topic-only
-    default (curator_validation_data_context: ATP:0000406 for WB). A supplied term
-    must be a valid ATP id (422 otherwise), since an update in place does not go
-    through create_tag's check.
+    may pick in the grid's validation popup. Omitted, an existing verdict keeps its
+    stored term, so a caller that does not send it (an older UI, a service account,
+    a script) never resets the curator's choice; a new verdict takes the MOD's
+    topic-only default (curator_validation_data_context: ATP:0000406 for WB). A
+    supplied term must be a valid ATP id (422 otherwise), since an update in place
+    does not go through create_tag's check.
 
     ``created_by`` names whose verdict this is (an agent label, already resolved by
     the caller); by default the current user. The editor recorded in updated_by is
@@ -3128,6 +3130,8 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
         lock_reference_tags(db, reference_id)
         owner = created_by or get_default_user_value()
         prior = _curator_verdicts(db, reference_id, source.tag_source_id, topic, wanted, owner)
+        if not data_context and prior and prior[0].data_context:
+            wanted["data_context"] = prior[0].data_context
 
         deleted_tag_ids = [extra.topic_entity_tag_id for extra in prior[1:]]
         if prior:

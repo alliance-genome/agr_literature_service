@@ -1093,6 +1093,12 @@ class TestTopicEntityTag:
             assert picked.json()["outcome"] == "updated"
             assert picked.json()["topic_entity_tag_id"] == first.json()["topic_entity_tag_id"]
             assert picked.json()["tag"]["data_context"] == "ATP:0000409"
+            # a caller that does not send it (older UI, service account) keeps the curator's choice
+            flipped = client.post(url="/topic_entity_tag/validate", json={**verdict, "negated": True},
+                                  headers=auth_headers)
+            assert flipped.status_code == status.HTTP_200_OK
+            assert flipped.json()["tag"]["negated"] is True
+            assert flipped.json()["tag"]["data_context"] == "ATP:0000409"
 
     @pytest.mark.usefixtures("curator_persons")
     def test_validate_topic_rejects_an_invalid_data_context(self, test_topic_entity_tag, test_mod,  # noqa
