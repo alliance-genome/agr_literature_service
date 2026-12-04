@@ -25,23 +25,22 @@ def delete_all_table_content(engine, db_session):
     if environ.get('TEST_CLEANUP') == "true":
         print("***** Deleting test data from all tables *****")
         with engine.begin() as conn:  # Use connection context
-            # Break the person<->agent FK cycle before deleting person rows. The
-            # cleanup never deletes the "agent" table (the default user is preserved
-            # below), so a curator (person-linked) agent row would survive while its
-            # person is deleted -- firing author/agent ON DELETE SET NULL on
-            # agent.person_id and leaving the row violating the agent
-            # (person_id IS NULL) <> (automation_username IS NULL) check. Convert any
-            # such row to an automation user first so the person delete is safe.
-            # Each gets its own name: automation_username is unique.
-            conn.execute(text(
-                "UPDATE agent "
-                "SET automation_username = COALESCE(automation_username, 'test_cleanup_' || id), "
-                "person_id = NULL "
-                "WHERE person_id IS NOT NULL"
-            ))
+            # The cleanup never deletes agents (the default user, and agent ids a test
+            # may still hold in the current-user context, stay valid): agent and its
+            # automation child rows are kept. A person is an agent (SCRUM-6995), so
+            # deleting the person rows leaves their agent rows behind; turn those into
+            # automation agents, each with its own name (automation names are unique).
             for table in reversed(Base.metadata.sorted_tables):
-                if table.fullname != "agent":
+                if table.fullname not in ("agent", "automation"):
                     conn.execute(table.delete())  # Use connection for execution
+            conn.execute(text(
+                "UPDATE agent SET agent_type = 'automation', display_name = 'test_cleanup_' || id "
+                "WHERE agent_type = 'person'"
+            ))
+            conn.execute(text(
+                "INSERT INTO automation (id) SELECT a.id FROM agent a "
+                "WHERE a.agent_type = 'automation' AND NOT EXISTS (SELECT 1 FROM automation m WHERE m.id = a.id)"
+            ))
         db_session.commit()  # Commit the transaction
 
 
@@ -70,6 +69,24 @@ def _get_engine():
     return _engine
 
 
+# Automation agents the tests name as created_by / updated_by. An API client may only
+# name an existing agent (PR #1417 review), so they exist before every test, as the
+# loaders' automation agents (and the WB placeholders) do in ABC.
+TEST_AUTOMATION_AGENTS = (
+    "WBPerson", "WBPerson1", "WBPerson2", "STACIA", "NASH", "OTTO", "MANUAL_CREATOR",
+    "curator", "curator1", "curator2", "c", "u", "me", "somebody", "some_pipeline", "some_classification_pipeline",
+    "original_creator", "different_creator", "original_updater", "different_updater",
+    "FB Author Submission",
+)
+
+
+def _ensure_test_automation_agents(db_session: Session) -> None:
+    from agr_literature_service.api.user import resolve_agent_id
+    for label in TEST_AUTOMATION_AGENTS:
+        resolve_agent_id(db_session.connection(), label, allow_create=True)
+    db_session.commit()
+
+
 @pytest.fixture
 def db() -> Generator[Session, None, None]:
     print("***** Creating DB session *****")
@@ -82,6 +99,7 @@ def db() -> Generator[Session, None, None]:
         db_session = sessionmaker(bind=engine, autoflush=True)()  # Create session
         db_session.commit()
         delete_all_table_content(engine, db_session)  # Clean before test starts
+        _ensure_test_automation_agents(db_session)
         yield db_session
         delete_all_table_content(engine, db_session)  # Clean after test ends
         drop_open_db_sessions(db_session)  # Close any open sessions

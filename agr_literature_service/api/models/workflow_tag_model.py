@@ -5,7 +5,7 @@ workflow_tag_model.py
 
 from typing import Dict, List
 from sqlalchemy import (BigInteger, Column, ForeignKey, String, UniqueConstraint, CheckConstraint)
-from sqlalchemy.orm import relationship, Mapped
+from sqlalchemy.orm import relationship, Mapped, validates
 
 from agr_literature_service.api.database.base import Base
 from agr_literature_service.api.database.versioning import enable_versioning
@@ -83,6 +83,12 @@ class WorkflowTagModel(AuditedModel, Base):
     )
 
     dataset_entries: Mapped[List["DatasetEntryModel"]] = relationship(back_populates="supporting_workflow_tag")  # type: ignore  # noqa
+
+    @validates('curation_tag')
+    def _blank_curation_tag_is_none(self, _key, value):
+        # A blank curation tag ('' is what the UI sends for a cleared cell) means no curation tag:
+        # store NULL, not '' (SCRUM-7066). Every writer (PATCH, transitions, creates) passes here.
+        return None if value is not None and not value.strip() else value
 
     def __str__(self):
         """

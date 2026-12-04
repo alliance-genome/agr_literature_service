@@ -14,7 +14,7 @@ from agr_literature_service.api.crud import topic_entity_tag_crud
 from agr_literature_service.api.crud.user_utils import resolve_named_person
 from agr_literature_service.api.crud.topic_entity_tag_crud import revalidate_all_tags, \
     TET_REVALIDATION_LOCK_NAMESPACE
-from agr_literature_service.api.models import PersonModel, ReferenceModel, TopicEntityTagModel
+from agr_literature_service.api.models import AutomationModel, PersonModel, ReferenceModel, TopicEntityTagModel
 from agr_cognito_py import get_authentication_token
 from ..fixtures import db, _get_engine # noqa
 from .fixtures import auth_headers # noqa
@@ -1062,6 +1062,57 @@ class TestTopicEntityTag:
             assert noted.json()["tag"]["note"] == "on second look"
             mock_revalidate.assert_not_called()
 
+    @pytest.mark.usefixtures("curator_persons")
+    def test_validate_topic_stores_the_picked_data_context(self, test_topic_entity_tag, test_mod,  # noqa
+                                                           auth_headers):  # noqa
+        # SCRUM-6815: the grid's validation popup may pick the verdict's data context;
+        # omitted, it is the MOD's topic-only default, and a change is an in-place edit.
+        load_name_to_atp_and_relationships_mock()
+        with TestClient(app) as client, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_ancestors") as mock_get_ancestors, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_descendants") as mock_get_descendants, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.get_curie_to_name_from_all_tets") as \
+                mock_get_curie_to_name_from_all_tets, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.build_curie_to_name_map") as \
+                mock_build_curie_to_name_map, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.atp_return_invalid_ids",
+                      return_value=[]):
+            mock_get_ancestors.return_value = []
+            mock_get_descendants.return_value = []
+            mock_get_curie_to_name_from_all_tets.return_value = {}
+            mock_build_curie_to_name_map.return_value = {'ATP:0000122': 'ATP:0000122'}
+            verdict = {"created_by": VALIDATING_CURATOR,
+                       "reference_curie": test_topic_entity_tag.related_ref_curie, "topic": "ATP:0000122",
+                       "mod_abbreviation": test_mod.new_mod_abbreviation, "negated": False}
+            first = client.post(url="/topic_entity_tag/validate", json=verdict, headers=auth_headers)
+            assert first.status_code == status.HTTP_200_OK
+            assert first.json()["tag"]["data_context"] == "ATP:0000405"
+            picked = client.post(url="/topic_entity_tag/validate",
+                                 json={**verdict, "data_context": "ATP:0000409"}, headers=auth_headers)
+            assert picked.status_code == status.HTTP_200_OK
+            assert picked.json()["outcome"] == "updated"
+            assert picked.json()["topic_entity_tag_id"] == first.json()["topic_entity_tag_id"]
+            assert picked.json()["tag"]["data_context"] == "ATP:0000409"
+            # a caller that does not send it (older UI, service account) keeps the curator's choice
+            flipped = client.post(url="/topic_entity_tag/validate", json={**verdict, "negated": True},
+                                  headers=auth_headers)
+            assert flipped.status_code == status.HTTP_200_OK
+            assert flipped.json()["tag"]["negated"] is True
+            assert flipped.json()["tag"]["data_context"] == "ATP:0000409"
+
+    @pytest.mark.usefixtures("curator_persons")
+    def test_validate_topic_rejects_an_invalid_data_context(self, test_topic_entity_tag, test_mod,  # noqa
+                                                            auth_headers):  # noqa
+        with TestClient(app) as client, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.atp_return_invalid_ids",
+                      return_value=["ATP:9999999"]):
+            response = client.post(url="/topic_entity_tag/validate", headers=auth_headers, json={
+                "created_by": VALIDATING_CURATOR, "reference_curie": test_topic_entity_tag.related_ref_curie,
+                "topic": "ATP:0000122", "mod_abbreviation": test_mod.new_mod_abbreviation,
+                "data_context": "ATP:9999999"})
+            assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+            assert "ATP:9999999" in response.json()["detail"]
+
     def test_validate_topic_for_a_named_owner_with_dates(self, test_topic_entity_tag, test_mod, db):  # noqa
         # SCRUM-6853: a service account records a verdict for a curator (created_by)
         # with the curator's own times. The earlier verdict is found by that owner,
@@ -1105,16 +1156,18 @@ class TestTopicEntityTag:
     def test_validate_topic_names_a_person_without_an_agent(self, test_topic_entity_tag, test_mod,  # noqa
                                                             auth_headers, db):  # noqa
         # SCRUM-6853 review: through the router with the service token. A person who
-        # never logged in to ABC gets an agent and owns the verdict; an automation
-        # agent is refused even when its label looks like a person's curie.
+        # never logged in to ABC owns the verdict (a person is its own agent,
+        # SCRUM-6995); an automation agent is refused even when its label looks like
+        # a person's curie.
         load_name_to_atp_and_relationships_mock()
         newcomer = "AGRKB:test-curator-without-agent"
         db.add(PersonModel(display_name="Curator Without Agent", curie=newcomer))
-        db.execute(text("INSERT INTO agent (person_id, automation_username) "
-                        "VALUES (NULL, 'AGRKB:test-automation-lookalike')"))
+        db.execute(text("WITH a AS (INSERT INTO agent (agent_type, display_name, date_created) "
+                        "VALUES ('automation', 'AGRKB:test-automation-lookalike', now()) RETURNING id) "
+                        "INSERT INTO automation (id) SELECT id FROM a"))
         db.commit()
-        agents = text("SELECT count(*) FROM agent a JOIN person p ON p.id = a.person_id WHERE p.curie = :c")
-        assert db.execute(agents, {"c": newcomer}).scalar() == 0
+        agents = text("SELECT count(*) FROM agent a JOIN person p ON p.id = a.id WHERE p.curie = :c")
+        assert db.execute(agents, {"c": newcomer}).scalar() == 1
         body = {"reference_curie": test_topic_entity_tag.related_ref_curie, "topic": "ATP:0000122",
                 "mod_abbreviation": test_mod.new_mod_abbreviation, "negated": False}
         with TestClient(app) as client, \
@@ -1170,7 +1223,6 @@ class TestTopicEntityTag:
         automation users row was minted for it. A PATCH audit field that does
         not resolve to an existing user must be dropped (the audited-model
         listener stamps the authenticated user), and no users row created."""
-        from agr_literature_service.api.models.user_model import UserModel
         cognito_sub = "74e854e8-70a1-7001-07e9-7c8d755cd538"
         with TestClient(app) as client:
             response = client.patch(f"/topic_entity_tag/{test_topic_entity_tag.new_tet_id}",
@@ -1189,7 +1241,7 @@ class TestTopicEntityTag:
             TopicEntityTagModel.topic_entity_tag_id == test_topic_entity_tag.new_tet_id).one()
         assert tag.note == "entity corrected again"
         assert tag.updated_by not in (cognito_sub, "nobody@example.org")
-        assert db.query(UserModel).filter_by(automation_username=cognito_sub).one_or_none() is None
+        assert db.query(AutomationModel).filter_by(display_name=cognito_sub).one_or_none() is None
 
     def test_patch_keeps_resolvable_updated_by(self, db, test_topic_entity_tag, auth_headers):  # noqa
         """Counterpart to test_patch_drops_unresolvable_updated_by: an
@@ -1197,11 +1249,10 @@ class TestTopicEntityTag:
         The target user differs from the tag's current updated_by (WBPerson1),
         so the assertion can tell honored from dropped; the equal-value case is
         test_patch_keeps_unchanged_audit_fields."""
-        from agr_literature_service.api.models.user_model import UserModel
         # agents survive the per-test cleanup, so get-or-create this seed
         # user to keep the suite re-runnable against a persistent DB.
-        if db.query(UserModel).filter_by(automation_username="WBPerson2").one_or_none() is None:
-            db.add(UserModel(automation_username="WBPerson2"))
+        if db.query(AutomationModel).filter_by(display_name="WBPerson2").one_or_none() is None:
+            db.add(AutomationModel(display_name="WBPerson2"))
             db.commit()
         with TestClient(app) as client:
             response = client.patch(f"/topic_entity_tag/{test_topic_entity_tag.new_tet_id}",
@@ -4564,14 +4615,16 @@ class TestRevalidationOutcomeEmail:
 class TestDeprecatedExperimentallyStudiedDataContext:
     """SCRUM-6815: ATP:0000325 "experimentally studied data" was deprecated in the
     2026-10-30 ATP release, with no parent, and every MOD moved off it in one
-    cutover (DATA_CONTEXT_DEFAULTS, plus a backfill of the stored tags)."""
+    cutover (DATA_CONTEXT_DEFAULTS, plus a backfill of the stored tags). WB puts
+    ATP:0000406 experimentally studied data on every tag, topic-only ones included
+    (2026-12-04)."""
 
     @pytest.mark.parametrize("mod_abbreviation, has_entity, expected", [
         ("FB", False, "ATP:0000405"),
         ("FB", True, "ATP:0000405"),
         ("ZFIN", False, "ATP:0000405"),
         ("ZFIN", True, "ATP:0000406"),
-        ("WB", False, "ATP:0000405"),
+        ("WB", False, "ATP:0000406"),
         ("WB", True, "ATP:0000406"),
         ("SGD", False, "ATP:0000405"),
         ("SGD", True, "ATP:0000405"),
@@ -4587,12 +4640,15 @@ class TestDeprecatedExperimentallyStudiedDataContext:
         assert resolve_default_data_context(None, {"entity": "ZFIN:ZDB-GENE-990415-8"}, "ZFIN") == "ATP:0000406"
         assert resolve_default_data_context(None, {"entity": None}, "ZFIN") == "ATP:0000405"
 
-    def test_curator_validation_uses_experimental_data(self):
-        # one value for every MOD: ATP:0000405 is the same term as FB's and ZFIN's
-        # and now WB's topic tags, sits under the ATP:0000323 root that older WB topic tags
-        # carry, and ATP:0000406 sits under it
-        from agr_literature_service.api.crud.topic_entity_tag_crud import CURATOR_VALIDATION_DATA_CONTEXT
-        assert CURATOR_VALIDATION_DATA_CONTEXT == "ATP:0000405"
+    @pytest.mark.parametrize("mod_abbreviation, expected", [
+        ("WB", "ATP:0000406"), ("FB", "ATP:0000405"), ("ZFIN", "ATP:0000405"), ("SGD", "ATP:0000405"),
+        (None, "ATP:0000405"),
+    ])
+    def test_curator_validation_takes_the_mod_topic_default(self, mod_abbreviation, expected):
+        # a positive verdict validates only tags as general as itself or more, so it is as
+        # specific as the MOD's topic tags: WB's classifiers write ATP:0000406
+        from agr_literature_service.api.crud.topic_entity_tag_crud import curator_validation_data_context
+        assert curator_validation_data_context(mod_abbreviation) == expected
 
     @staticmethod
     def _source_for_mod(client, auth_headers, mod_abbreviation):  # noqa
@@ -4611,7 +4667,7 @@ class TestDeprecatedExperimentallyStudiedDataContext:
         return response.json()["tag_source_id"]
 
     @pytest.mark.parametrize("mod_abbreviation, expected", [("FB", "ATP:0000405"), ("ZFIN", "ATP:0000405"),
-                                                            ("WB", "ATP:0000405")])
+                                                            ("WB", "ATP:0000406")])
     def test_topic_tag_without_data_context_gets_the_mod_default(self, test_reference, auth_headers,  # noqa
                                                                  mod_abbreviation, expected):
         load_name_to_atp_and_relationships_mock()
@@ -4801,11 +4857,10 @@ class TestTopicEntityTagBatch:
         assert exc_info.value.detail["change"] == {"kind": "delete", "index": 0}
         assert self._state(db, reference_id) == before
 
-    def test_batch_failure_with_a_new_label_stores_nothing(self, db, test_topic_entity_tag,  # noqa
-                                                           test_tag_source):  # noqa
-        # a label never seen before is created as an agent with a commit; inside the batch that commit
-        # would store the changes made before it and release the reference lock (review C1)
-        from agr_literature_service.api.models.user_model import UserModel
+    def test_batch_with_an_unknown_label_is_refused_and_stores_nothing(self, db, test_topic_entity_tag,  # noqa
+                                                                       test_tag_source):  # noqa
+        # an API client only names existing agents (PR #1417 review): a create naming a WB person not in
+        # ABC is a 422 before the batch starts, nothing is stored and no agent is created
         ref = test_topic_entity_tag.related_ref_curie
         reference_id = self._reference_id(db, ref)
         before = self._state(db, reference_id)
@@ -4814,13 +4869,11 @@ class TestTopicEntityTagBatch:
             self._batch(db, ref,
                         create=[self._payload(ref, test_tag_source.new_source_id, entity="WB:WBGene00000077",
                                               created_by=label, updated_by=label, force_insertion=True)],
-                        delete=[test_topic_entity_tag.new_tet_id, 999999999])
-        assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
-        assert exc_info.value.detail["change"] == {"kind": "delete", "index": 1}
+                        delete=[test_topic_entity_tag.new_tet_id])
+        assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
         assert self._state(db, reference_id) == before
-        # the agent itself may stay: it is created before the batch, as a single create does
         db.expire_all()
-        assert db.query(UserModel).filter_by(automation_username=label).one_or_none() is not None
+        assert db.query(AutomationModel).filter_by(display_name=label).one_or_none() is None
 
     def test_batch_create_sees_the_updates(self, db, test_topic_entity_tag, test_tag_source):  # noqa
         # moving the fixture tag from gene 3001 to 3002 and adding a tag for 3001 (same creator, topic, source)

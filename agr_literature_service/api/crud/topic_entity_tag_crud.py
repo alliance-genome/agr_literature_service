@@ -147,27 +147,32 @@ EXISTING_DATA_NOVELTY_ATP = "ATP:0000334"
 #     |-- ATP:0000324  mentioned data
 #     |   |-- ATP:0000360  background information
 #     |   +-- ATP:0000405  experimental data
-#     |       |-- ATP:0000406  experimentally studied entity (-> 407, 408)
-#     |       +-- ATP:0000409  supporting experimental entity (-> 327, 328, 410)
+#     |       |-- ATP:0000406  experimentally studied data (-> 407, 408)
+#     |       +-- ATP:0000409  supporting experimental data (-> 327, 328, 410)
 #     +-- ATP:0000404  nomenclature error
-# ATP:0000325 "experimentally studied data", the previous default, was
-# deprecated with no parent and no replacement; every MOD moved off it together
-# (SCRUM-6815), with a backfill of the stored tags.
+# The terms are neutral: whether a tag is about a topic, an entity or both is
+# told by the tag itself, so any term can go on any tag (406 and 409 were
+# labelled "... entity" until 2026-12). ATP:0000325 "experimentally studied
+# data", the previous default, was deprecated with no parent and no
+# replacement; every MOD moved off it (SCRUM-6815), with a backfill of the
+# stored tags.
 EXPERIMENTAL_DATA_CONTEXT_ATP = "ATP:0000405"
 EXPERIMENTALLY_STUDIED_ENTITY_DATA_CONTEXT_ATP = "ATP:0000406"
 
 # The data_context for a tag no ml_model speaks for (curator and author entry,
 # the MOD loaders), as (topic-only tag, tag with an entity), by the MOD that made
 # it. Curation policy from SCRUM-6815: FB asked for experimental data on
-# everything; ZFIN and WB for experimental data on topic tags and experimentally
-# studied entities on entity tags (WB topic tags used the ATP:0000323 root until
-# Kimberly's answer on 2026-11-10). The backfill applied the same table, and it
-# has to keep agreeing with the stored rows: check_for_duplicate_tags keys on
-# data_context, so a default that disagrees turns would-be 409s into
-# duplicates. Keep in step with DATA_CONTEXT_DEFAULTS in the UI
-# (dataContextDefaults.js).
+# everything; ZFIN for experimental data on topic tags and experimentally
+# studied data on entity tags; WB for experimentally studied data on every tag,
+# topic-only ones included (2026-12-04), so that a topic tag makes the same
+# claim as the entity tags it validates and is validated by. The backfill
+# applied the same table, and it has to keep agreeing with the stored rows:
+# check_for_duplicate_tags keys on data_context, so a default that disagrees
+# turns would-be 409s into duplicates. Keep in step with DATA_CONTEXT_DEFAULTS
+# in the UI (dataContextDefaults.js) and in the extraction pipelines
+# (utils/abc_utils.py).
 DATA_CONTEXT_DEFAULTS: Dict[str, Tuple[str, str]] = {
-    "WB": (EXPERIMENTAL_DATA_CONTEXT_ATP, EXPERIMENTALLY_STUDIED_ENTITY_DATA_CONTEXT_ATP),
+    "WB": (EXPERIMENTALLY_STUDIED_ENTITY_DATA_CONTEXT_ATP, EXPERIMENTALLY_STUDIED_ENTITY_DATA_CONTEXT_ATP),
     "FB": (EXPERIMENTAL_DATA_CONTEXT_ATP, EXPERIMENTAL_DATA_CONTEXT_ATP),
     "ZFIN": (EXPERIMENTAL_DATA_CONTEXT_ATP, EXPERIMENTALLY_STUDIED_ENTITY_DATA_CONTEXT_ATP),
 }
@@ -180,20 +185,28 @@ DATA_CONTEXT_DEFAULT_OTHER_MODS: Tuple[str, str] = (EXPERIMENTAL_DATA_CONTEXT_AT
 # source. data_novelty is required (non-null column) and the UI hardcodes the
 # "no data" term for these topic-level validations.
 # The source-identifying constants moved to tag_source_crud with the ABC-source
-# helper (SCRUM-6518). Only these two are still used here: they describe the TET
+# helper (SCRUM-6518). Only this one is still used here (the data_context is
+# curator_validation_data_context, by MOD): it describes the TET
 # rows the validation path writes, not the source itself.
 CURATOR_VALIDATION_DATA_NOVELTY = "ATP:0000335"
-# SCRUM-6815: ATP:0000405 for every MOD. A positive tag validates tags whose
-# data_context is the same or an ancestor, and a more specific one is validated
-# by it, so this one value covers older WB topic tags at the ATP:0000323 root, ATP:0000405 tags
-# and ATP:0000406 entity tags alike.
-CURATOR_VALIDATION_DATA_CONTEXT = EXPERIMENTAL_DATA_CONTEXT_ATP
 
 
 def default_data_context_for_mod(mod_abbreviation: Optional[str], has_entity: bool) -> str:
     """The data_context for a tag no ml_model speaks for, from DATA_CONTEXT_DEFAULTS."""
     topic_only, with_entity = DATA_CONTEXT_DEFAULTS.get(mod_abbreviation or "", DATA_CONTEXT_DEFAULT_OTHER_MODS)
     return with_entity if has_entity else topic_only
+
+
+def curator_validation_data_context(mod_abbreviation: Optional[str]) -> str:
+    """The data_context of a curator's topic-level verdict: the MOD's topic-only default.
+
+    A positive tag validates only tags whose data_context is the same or more
+    general, so the verdict has to be at least as specific as what the MOD's
+    pipelines write on topic tags: ATP:0000406 for WB (whose classifiers write it),
+    ATP:0000405 for every other MOD. A negative verdict on ATP:0000406 still
+    validates the more specific terms below it (SCRUM-6815).
+    """
+    return default_data_context_for_mod(mod_abbreviation, has_entity=False)
 
 
 def resolve_default_data_context(db: Session, topic_entity_tag_data: dict,
@@ -872,7 +885,7 @@ def show_tag(db: Session, topic_entity_tag_id: int):      # noqa: C901
         if ml:
             topic_entity_tag_data["ml_model_version"] = ml.version_num
 
-    # --- Map users.id -> person.display_name where users.person_id is not null ---
+    # --- Map agent labels (person curies) -> the person's display_name ---
     user_ids: Set[str] = set()
 
     # top-level created_by / updated_by
@@ -944,7 +957,7 @@ def apply_tag_patch(db: Session, topic_entity_tag: TopicEntityTagModel,
     # that maps to no users row (e.g. the UI sending its Cognito token sub,
     # SCRUM-6459) is dropped so the audited-model before_update listener stamps
     # the authenticated user, instead of the raw value being stored and an
-    # orphan automation users row being minted by the auto-create path.
+    # orphan automation agent being minted.
     for audit_field in ("created_by", "updated_by"):
         if patch_data_dict.get(audit_field) is None:
             continue
@@ -1036,10 +1049,10 @@ def _batch_tag(db: Session, tag_id: int, reference_id: int) -> TopicEntityTagMod
 
 
 def _create_batch_agents(db: Session, request: TopicEntityTagBatchRequest) -> None:
-    """Create, before the batch starts, the agents its creates name: a new agent is committed
-    at once (_ensure_automation_user), which inside the batch would store the changes made
-    so far and release the reference lock. A single create makes them the same way. Labels
-    named only by updates are left to apply_tag_patch, which drops unknown ones (SCRUM-6459)."""
+    """Check, before the batch starts, that the created_by / updated_by its creates name are
+    existing agents: one that names no agent is a 422 for that create, and none is created
+    (PR #1417 review). Labels named only by updates are left to apply_tag_patch, which drops
+    unknown ones (SCRUM-6459)."""
     for index, new_tag in enumerate(request.create):
         try:
             labels = {field: map_to_user_id(getattr(new_tag, field), db)
@@ -3047,8 +3060,17 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
                    negated: bool = False, note: Optional[str] = None,
                    species: Optional[str] = None, created_by: Optional[str] = None,
                    date_created: Optional[datetime] = None,
-                   date_updated: Optional[datetime] = None) -> Dict[str, Any]:
+                   date_updated: Optional[datetime] = None,
+                   data_context: Optional[str] = None) -> Dict[str, Any]:
     """Write path for the grid's Validation column (SCRUM-6242 increment 5).
+
+    ``data_context`` is the verdict's data context (SCRUM-6815), which the curator
+    may pick in the grid's validation popup. Omitted, an existing verdict keeps its
+    stored term, so a caller that does not send it (an older UI, a service account,
+    a script) never resets the curator's choice; a new verdict takes the MOD's
+    topic-only default (curator_validation_data_context: ATP:0000406 for WB). A
+    supplied term must be a valid ATP id (422 otherwise), since an update in place
+    does not go through create_tag's check.
 
     ``created_by`` names whose verdict this is (an agent label, already resolved by
     the caller); by default the current user. The editor recorded in updated_by is
@@ -3082,6 +3104,9 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
     leftover verdicts removed) and tag, the values stored, with the raw
     creator/updater ids and their display names. The response is built before the
     commit, so an error anywhere means nothing changed."""
+    if data_context and atp_return_invalid_ids([data_context]):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail=f"{data_context} is not valid.")
     source = get_or_create_abc_source(db, mod_abbreviation)
     reference_id = get_reference_id_from_curie_or_id(db, reference_curie)
     # The values the verdict is stored with, derived exactly as create_tag derives
@@ -3091,7 +3116,7 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
         "topic": topic, "entity": None, "entity_type": None, "display_tag": None,
         "species": species, "negated": negated, "note": note,
         "data_novelty": CURATOR_VALIDATION_DATA_NOVELTY,
-        "data_context": CURATOR_VALIDATION_DATA_CONTEXT,
+        "data_context": data_context or curator_validation_data_context(mod_abbreviation),
     }
     set_provider_derived_fields(db, wanted, source)
 
@@ -3105,6 +3130,8 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
         lock_reference_tags(db, reference_id)
         owner = created_by or get_default_user_value()
         prior = _curator_verdicts(db, reference_id, source.tag_source_id, topic, wanted, owner)
+        if not data_context and prior and prior[0].data_context:
+            wanted["data_context"] = prior[0].data_context
 
         deleted_tag_ids = [extra.topic_entity_tag_id for extra in prior[1:]]
         if prior:
@@ -3134,7 +3161,7 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
                 entity_type=None,
                 species=species,
                 data_novelty=CURATOR_VALIDATION_DATA_NOVELTY,
-                data_context=CURATOR_VALIDATION_DATA_CONTEXT,
+                data_context=wanted["data_context"],
                 negated=negated,
                 note=note,
                 tag_source_id=source.tag_source_id,
@@ -3264,7 +3291,7 @@ def get_all_topic_entity_tags_by_mod(db: Session, mod_abbreviation: str, days_up
     last_date_updated = past_date.strftime("%Y-%m-%d")
 
     rows = db.execute(text(f"SELECT cr.curie, {audited_columns_sql(TopicEntityTagModel, 'tet')}, "
-                           "get_most_current_email(u.person_id) AS email "
+                           "get_most_current_email(u.id) AS email "  # person.id = agent.id
                            "FROM cross_reference cr "
                            "JOIN topic_entity_tag tet ON cr.reference_id = tet.reference_id AND cr.curie_prefix = :mod_abbreviation "
                            "JOIN tag_source tets ON tet.tag_source_id = tets.id "
