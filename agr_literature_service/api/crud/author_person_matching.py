@@ -378,8 +378,12 @@ def _surname_pool(db: Session, last_name: str) -> Dict[int, list]:
 def _prior_links(db: Session, person_ids: List[int], reference_id: int) -> Dict[int, list]:
     """person_id -> for each author row linked to that person on other papers, the set
     of (normalized surname, given initial) its name can be read as."""
-    rows = db.query(AuthorModel).filter(AuthorModel.person_id.in_(person_ids),
-                                        AuthorModel.reference_id != reference_id).all()
+    # Only the name columns author_name_readings reads: a common name's candidates can
+    # have thousands of linked author rows, and whole ORM rows are wasted on them.
+    rows = db.query(AuthorModel.person_id, AuthorModel.last_name, AuthorModel.first_name,
+                    AuthorModel.first_initial, AuthorModel.name).filter(
+        AuthorModel.person_id.in_(person_ids),
+        AuthorModel.reference_id != reference_id).all()
     links: Dict[int, list] = defaultdict(list)
     for row in rows:
         links[row.person_id].append({(normalize_name(surname), given[:1])
