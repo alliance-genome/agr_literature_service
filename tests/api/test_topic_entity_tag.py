@@ -1062,6 +1062,7 @@ class TestTopicEntityTag:
             assert noted.json()["tag"]["note"] == "on second look"
             mock_revalidate.assert_not_called()
 
+    @pytest.mark.usefixtures("curator_persons")
     def test_validate_topic_stores_the_picked_data_context(self, test_topic_entity_tag, test_mod,  # noqa
                                                            auth_headers):  # noqa
         # SCRUM-6815: the grid's validation popup may pick the verdict's data context;
@@ -1093,6 +1094,7 @@ class TestTopicEntityTag:
             assert picked.json()["topic_entity_tag_id"] == first.json()["topic_entity_tag_id"]
             assert picked.json()["tag"]["data_context"] == "ATP:0000409"
 
+    @pytest.mark.usefixtures("curator_persons")
     def test_validate_topic_rejects_an_invalid_data_context(self, test_topic_entity_tag, test_mod,  # noqa
                                                             auth_headers):  # noqa
         with TestClient(app) as client, \
