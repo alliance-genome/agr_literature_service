@@ -572,8 +572,8 @@ def reset_file_needed_after_deleting_last_file(db: Session, reference_id, file_m
     """After a file other than a final main PDF is deleted, move each affected MOD at "file upload
     in progress" that has no file left on the paper (its own or a PMC one) back to "file needed"
     (SCRUM-7044); before, its last supplement could go and leave it "in progress". A PMC file
-    affects every corpus MOD. A MOD without that transition keeps its status: the file is
-    already deleted, so this only logs."""
+    affects every corpus MOD. The file is already deleted (and committed), so a failed
+    transition, of any kind, only logs: the DELETE must not answer 500 for a file that is gone."""
     mods = corpus_mods(db, reference_id) if 'PMC' in file_mods or not file_mods else set(file_mods)
     for mod_abbreviation in mods:
         if get_current_workflow_status(db, str(reference_id), file_upload_process_atp_id,
@@ -590,10 +590,11 @@ def reset_file_needed_after_deleting_last_file(db: Session, reference_id, file_m
             continue
         try:
             transition_to_workflow_status(db, str(reference_id), mod_abbreviation, file_needed_tag_atp_id)
-        except HTTPException as e:
+        except Exception as e:
             db.rollback()
+            detail = e.detail if isinstance(e, HTTPException) else e
             logger.warning(f"reference_id {reference_id} {mod_abbreviation}: no file left, but could not "
-                           f"move 'file upload in progress' to 'file needed': {e.detail}")
+                           f"move 'file upload in progress' to 'file needed': {detail}")
 
 
 def cleanup_wft_tet_tags_for_deleted_main_pdf(db: Session, reference_id, all_mods, access_level, change_file_status=False):

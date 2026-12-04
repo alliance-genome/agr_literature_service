@@ -1,6 +1,10 @@
 """SCRUM-7044: deleting a MOD's last file (not a final main PDF) moves its "file upload in progress"
 back to "file needed"; a MOD with a file left, its own or a PMC one, keeps its status."""
+import logging
 from unittest.mock import patch
+
+import pytest
+from fastapi import HTTPException
 
 from agr_literature_service.api.crud import referencefile_crud
 from agr_literature_service.api.models import ModModel, ReferenceModel, ReferencefileModAssociationModel, \
@@ -62,3 +66,17 @@ def test_deleting_a_pmc_file_checks_every_corpus_mod(db):  # noqa
     _file(db, reference_id, "zfin_data", mods["ZFIN"])
     statuses = {"SGD": IN_PROGRESS, "FB": IN_PROGRESS, "ZFIN": IN_PROGRESS}
     assert _reset(db, reference_id, {"PMC"}, statuses) == [("FB", FILE_NEEDED), ("SGD", FILE_NEEDED)]
+
+
+@pytest.mark.parametrize("error", [
+    HTTPException(status_code=422, detail="no transition row"),
+    RuntimeError("a transition action failed"),
+])
+def test_a_failed_transition_only_logs(db, caplog, error):  # noqa
+    # the file is already gone: any error must not fail the DELETE
+    reference_id, _mods = _paper(db, 5)
+    with patch(f"{CRUD}.get_current_workflow_status", return_value=IN_PROGRESS), \
+            patch(f"{CRUD}.transition_to_workflow_status", side_effect=error), \
+            caplog.at_level(logging.WARNING, logger=referencefile_crud.logger.name):
+        referencefile_crud.reset_file_needed_after_deleting_last_file(db, reference_id, {"SGD"})
+    assert "could not move 'file upload in progress' to 'file needed'" in caplog.text
