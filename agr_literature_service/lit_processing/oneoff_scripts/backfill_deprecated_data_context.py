@@ -94,6 +94,13 @@ STUDIED_DATA_EXTRACTOR = f"""tet.ml_model_id IN (
     SELECT x.id FROM ml_model x JOIN mod em ON em.id = x.mod_id
     WHERE x.task_type = '{ENTITY_EXTRACTION_TASK}' AND em.abbreviation IN ({_EXTRACTOR_MODS_SQL})
       AND NOT ({_EXPERIMENTAL_DATA_EXTRACTORS_SQL}))"""
+# a tag of an extractor that keeps ATP:0000405 (ZFIN antibodies). The IS NOT NULL keeps
+# "NOT" of it true, not NULL, on a tag without an ml_model.
+EXPERIMENTAL_DATA_EXTRACTOR = f"""(tet.ml_model_id IS NOT NULL AND tet.ml_model_id IN (
+    SELECT x.id FROM ml_model x JOIN mod em ON em.id = x.mod_id
+    WHERE x.task_type = '{ENTITY_EXTRACTION_TASK}' AND ({_EXPERIMENTAL_DATA_EXTRACTORS_SQL})))"""
+# ZFIN entity tags take ATP:0000406, except the antibody extractor's, which follow their model
+ZFIN_STUDIED_ENTITY = f"({ZFIN_ENTITY} AND NOT {EXPERIMENTAL_DATA_EXTRACTOR})"
 
 BATCH_SIZE = 5000
 
@@ -109,12 +116,12 @@ RULES: List[Rule] = [
     Rule("WB tags on the deprecated term", DEPRECATED, EXPERIMENTALLY_STUDIED_DATA, IS_WB),
     Rule("WB tags on the root", DATA_CONTEXT_ROOT, EXPERIMENTALLY_STUDIED_DATA, IS_WB),
     Rule("WB tags on experimental data", EXPERIMENTAL_DATA, EXPERIMENTALLY_STUDIED_DATA, IS_WB),
-    Rule("ZFIN tags with an entity", DEPRECATED, EXPERIMENTALLY_STUDIED_DATA, ZFIN_ENTITY),
+    Rule("ZFIN tags with an entity", DEPRECATED, EXPERIMENTALLY_STUDIED_DATA, ZFIN_STUDIED_ENTITY),
     Rule("other entity extractor tags on the deprecated term", DEPRECATED, EXPERIMENTALLY_STUDIED_DATA,
          f"NOT {IS_WB} AND {STUDIED_DATA_EXTRACTOR}"),
     Rule("other entity extractor tags on experimental data", EXPERIMENTAL_DATA, EXPERIMENTALLY_STUDIED_DATA,
          f"NOT {IS_WB} AND {STUDIED_DATA_EXTRACTOR}"),
-    Rule("every other tag", DEPRECATED, EXPERIMENTAL_DATA, f"NOT {IS_WB} AND NOT {ZFIN_ENTITY}"),
+    Rule("every other tag", DEPRECATED, EXPERIMENTAL_DATA, f"NOT {IS_WB} AND NOT {ZFIN_STUDIED_ENTITY}"),
 ]
 
 _FROM = """

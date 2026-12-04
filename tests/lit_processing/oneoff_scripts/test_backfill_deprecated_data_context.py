@@ -189,6 +189,25 @@ class TestBackfill:
         assert _contexts(db, made) == {"gene none found": STUDIED, "antibody none found": EXPERIMENTAL,
                                        "classifier": EXPERIMENTAL}
 
+    def test_zfin_antibody_extractor_entity_tags_follow_their_model(self, db, tags, models, tmp_path):  # noqa
+        """A ZFIN entity tag on ATP:0000325 moves to ATP:0000406, but one from the antibody
+        extractor takes ATP:0000405 like its model, so a re-run of it finds the stored tag."""
+        reference_id, source_id = db.query(TopicEntityTagModel.reference_id, TopicEntityTagModel.tag_source_id).filter(
+            TopicEntityTagModel.topic_entity_tag_id == tags["ZFIN topic"]).one()
+        made = {}
+        for key, model_key, topic in (("gene", "ZFIN gene extractor", "ATP:0000005"),
+                                      ("antibody", "ZFIN antibody extractor", "ATP:0000096")):
+            tag = TopicEntityTagModel(reference_id=reference_id, topic=topic, entity_type=topic,
+                                      entity=f"ZFIN:{key}", entity_id_validation="alliance",
+                                      tag_source_id=source_id, negated=False, data_novelty="ATP:0000334",
+                                      data_context=DEPRECATED, ml_model_id=models[model_key])
+            db.add(tag)
+            db.flush()
+            made[key] = tag.topic_entity_tag_id
+        db.commit()
+        _run(db, tmp_path)
+        assert _contexts(db, made) == {"gene": STUDIED, "antibody": EXPERIMENTAL}
+
     def test_dry_run_leaves_the_ml_models(self, db, models, tmp_path):  # noqa
         planned, _ = _run(db, tmp_path, commit=False)
         assert planned["ml_models"] == 5
