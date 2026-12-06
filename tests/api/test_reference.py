@@ -259,6 +259,28 @@ class TestReference:
             delete_response = client.delete(url=f"/reference/{test_reference.new_ref_curie}", headers=auth_headers)
             assert delete_response.status_code == status.HTTP_404_NOT_FOUND
 
+    def test_delete_reference_deletes_its_mod_reference_types(self, db, auth_headers, # noqa
+                                                              populate_test_mod_reference_types): # noqa
+        """SCRUM-7037: the rows used to stay behind with reference_id NULL."""
+        with TestClient(app) as client:
+            new_reference = {
+                "title": "Sequence record",
+                "category": "other",
+                "mod_reference_types": [{"reference_type": "book", "mod_abbreviation": "FB"}]
+            }
+            curie = client.post(url="/reference/", json=new_reference, headers=auth_headers).json()['curie']
+            reference_id = db.query(ReferenceModel.reference_id).filter(ReferenceModel.curie == curie).scalar()
+            rmrt_ids = [row[0] for row in db.execute(text(
+                "SELECT id FROM reference_mod_referencetype WHERE reference_id = :rid"), {"rid": reference_id})]
+            assert len(rmrt_ids) == 1
+
+            delete_response = client.delete(url=f"/reference/{curie}", headers=auth_headers)
+            assert delete_response.status_code == status.HTTP_204_NO_CONTENT
+            db.expire_all()
+            remaining = db.execute(text("SELECT count(*) FROM reference_mod_referencetype WHERE id = ANY(:ids)"),
+                                   {"ids": rmrt_ids}).scalar()
+            assert remaining == 0
+
     @patch("agr_literature_service.api.crud.ateam_db_helpers.load_name_to_atp_and_relationships",
            load_name_to_atp_and_relationships_mock)
     def test_reference_mca_wb(self, db, auth_headers): # noqa
