@@ -11,7 +11,7 @@ from agr_literature_service.lit_processing.utils.sqlalchemy_utils import create_
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.pubmed_update_resources_nlm import \
     update_resource_pubmed_nlm
 from agr_literature_service.lit_processing.data_ingest.utils.file_processing_utils import \
-    download_file
+    download_file, get_deleted_pmids, get_record_pmid, split_pubmed_file
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.pubmed_update_references_single_mod \
     import update_data
 from agr_literature_service.lit_processing.utils.db_read_utils import sort_pmids, \
@@ -99,29 +99,14 @@ def download_and_parse_daily_update(db_session, pmids_all):  # pragma: no cover
         download_file(dailyFileUrl, dailyFile)
         with gzip.open(dailyFile, 'rb') as f_in:
             decompressed_content = f_in.read()
-            records = decompressed_content.decode('utf-8').split("</PubmedArticle>")
-            endOfcontent = records.pop()
-            deleteRecords = []
-            if "<DeleteCitation>" in endOfcontent:
-                deleteRecords = endOfcontent.split("<DeleteCitation>")[1].split("</deleteRecords>")[0].split('\n')
-            header = None
+            _header, _root_tag, records, endOfcontent = split_pubmed_file(decompressed_content.decode('utf-8'))
             for record in records:
-                if header is None:
-                    header_lines = record.split("<PubmedArticleSet>")
-                    header = header_lines[0].replace('\n', '')
-                    record = header_lines[1]
-                lines = record.split('\n')
-                for line in lines:
-                    if '<PMID Version="1">' in line:
-                        pmid = line.split('>')[1].split('<')[0]
-                        if pmid and pmid.isdigit() and pmid in pmids_all:
-                            updated_pmids.append(pmid)
-                        break
-            for record in deleteRecords:
-                if record.startswith('<PMID Version'):
-                    pmid = record.split('>')[1].split('<')[0]
-                    if pmid in pmids_all and pmid not in deleted_pmids:
-                        deleted_pmids.append(pmid)
+                pmid = get_record_pmid(record)
+                if pmid and pmid in pmids_all:
+                    updated_pmids.append(pmid)
+            for pmid in get_deleted_pmids(endOfcontent):
+                if pmid in pmids_all and pmid not in deleted_pmids:
+                    deleted_pmids.append(pmid)
 
         logger.info(f"{dailyfileName}: {len(updated_pmids)} PMIDs")
         if len(updated_pmids) > 0:

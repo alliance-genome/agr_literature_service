@@ -518,7 +518,11 @@ def destroy(db: Session, referencefile_id: int, mod_access: ModAccess):
     file_publication_status = referencefile.file_publication_status
     pdf_type = referencefile.pdf_type
     all_mods = set()
+    # the MODs whose file-upload status the deletion can change, read before the file goes
+    file_mods = set()
     if mod_access == ModAccess.ALL_ACCESS:
+        file_mods = {rfm.mod.abbreviation if rfm.mod_id is not None else 'PMC'
+                     for rfm in referencefile.referencefile_mods}
         # If this file is the source of any embeddings, drop those embeddings
         # (row + parquet) first: the embedding_file.source_referencefile_id FK is
         # ON DELETE CASCADE, so otherwise the cascade would remove the catalog
@@ -534,6 +538,7 @@ def destroy(db: Session, referencefile_id: int, mod_access: ModAccess):
             remove_from_s3_and_db(db, page_map)
         remove_from_s3_and_db(db, referencefile)
     elif mod_access != ModAccess.NO_ACCESS:
+        file_mods = {MOD_ACCESS_ABBR[mod_access]}
         for referencefile_mod in referencefile.referencefile_mods:
             if referencefile_mod.mod_id is None:
                 all_mods.add('PMC')
@@ -548,6 +553,48 @@ def destroy(db: Session, referencefile_id: int, mod_access: ModAccess):
     if file_class == 'main' and file_publication_status == 'final' and pdf_type == 'pdf':
         cleanup_wft_tet_tags_for_deleted_main_pdf(db, reference_id, all_mods,
                                                   MOD_ACCESS_ABBR[mod_access])
+    else:
+        reset_file_needed_after_deleting_last_file(db, reference_id, file_mods)
+
+
+def corpus_mods(db: Session, reference_id) -> set:
+    rows = db.execute(text("""
+        SELECT m.abbreviation
+        FROM mod_corpus_association mca
+        JOIN mod m ON mca.mod_id = m.id
+        WHERE mca.reference_id = :reference_id
+        AND mca.corpus = TRUE
+        """), {'reference_id': reference_id}).fetchall()
+    return {row[0] for row in rows}
+
+
+def reset_file_needed_after_deleting_last_file(db: Session, reference_id, file_mods: set) -> None:
+    """After a file other than a final main PDF is deleted, move each affected MOD at "file upload
+    in progress" that has no file left on the paper (its own or a PMC one) back to "file needed"
+    (SCRUM-7044); before, its last supplement could go and leave it "in progress". A PMC file
+    affects every corpus MOD. The file is already deleted (and committed), so a failed
+    transition, of any kind, only logs: the DELETE must not answer 500 for a file that is gone."""
+    mods = corpus_mods(db, reference_id) if 'PMC' in file_mods or not file_mods else set(file_mods)
+    for mod_abbreviation in mods:
+        if get_current_workflow_status(db, str(reference_id), file_upload_process_atp_id,
+                                       mod_abbreviation) != file_upload_in_progress_tag_atp_id:
+            continue
+        files_left = db.execute(text("""
+            SELECT count(*) FROM referencefile rf
+            JOIN referencefile_mod rfm ON rfm.referencefile_id = rf.id
+            JOIN mod m ON m.abbreviation = :mod
+            WHERE rf.reference_id = :reference_id
+            AND (rfm.mod_id = m.id OR rfm.mod_id IS NULL)
+            """), {'reference_id': reference_id, 'mod': mod_abbreviation}).scalar()
+        if files_left:
+            continue
+        try:
+            transition_to_workflow_status(db, str(reference_id), mod_abbreviation, file_needed_tag_atp_id)
+        except Exception as e:
+            db.rollback()
+            detail = e.detail if isinstance(e, HTTPException) else e
+            logger.warning(f"reference_id {reference_id} {mod_abbreviation}: no file left, but could not "
+                           f"move 'file upload in progress' to 'file needed': {detail}")
 
 
 def cleanup_wft_tet_tags_for_deleted_main_pdf(db: Session, reference_id, all_mods, access_level, change_file_status=False):

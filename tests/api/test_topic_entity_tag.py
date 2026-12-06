@@ -1062,6 +1062,57 @@ class TestTopicEntityTag:
             assert noted.json()["tag"]["note"] == "on second look"
             mock_revalidate.assert_not_called()
 
+    @pytest.mark.usefixtures("curator_persons")
+    def test_validate_topic_stores_the_picked_data_context(self, test_topic_entity_tag, test_mod,  # noqa
+                                                           auth_headers):  # noqa
+        # SCRUM-6815: the grid's validation popup may pick the verdict's data context;
+        # omitted, it is the MOD's topic-only default, and a change is an in-place edit.
+        load_name_to_atp_and_relationships_mock()
+        with TestClient(app) as client, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_ancestors") as mock_get_ancestors, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_descendants") as mock_get_descendants, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.get_curie_to_name_from_all_tets") as \
+                mock_get_curie_to_name_from_all_tets, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.build_curie_to_name_map") as \
+                mock_build_curie_to_name_map, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.atp_return_invalid_ids",
+                      return_value=[]):
+            mock_get_ancestors.return_value = []
+            mock_get_descendants.return_value = []
+            mock_get_curie_to_name_from_all_tets.return_value = {}
+            mock_build_curie_to_name_map.return_value = {'ATP:0000122': 'ATP:0000122'}
+            verdict = {"created_by": VALIDATING_CURATOR,
+                       "reference_curie": test_topic_entity_tag.related_ref_curie, "topic": "ATP:0000122",
+                       "mod_abbreviation": test_mod.new_mod_abbreviation, "negated": False}
+            first = client.post(url="/topic_entity_tag/validate", json=verdict, headers=auth_headers)
+            assert first.status_code == status.HTTP_200_OK
+            assert first.json()["tag"]["data_context"] == "ATP:0000405"
+            picked = client.post(url="/topic_entity_tag/validate",
+                                 json={**verdict, "data_context": "ATP:0000409"}, headers=auth_headers)
+            assert picked.status_code == status.HTTP_200_OK
+            assert picked.json()["outcome"] == "updated"
+            assert picked.json()["topic_entity_tag_id"] == first.json()["topic_entity_tag_id"]
+            assert picked.json()["tag"]["data_context"] == "ATP:0000409"
+            # a caller that does not send it (older UI, service account) keeps the curator's choice
+            flipped = client.post(url="/topic_entity_tag/validate", json={**verdict, "negated": True},
+                                  headers=auth_headers)
+            assert flipped.status_code == status.HTTP_200_OK
+            assert flipped.json()["tag"]["negated"] is True
+            assert flipped.json()["tag"]["data_context"] == "ATP:0000409"
+
+    @pytest.mark.usefixtures("curator_persons")
+    def test_validate_topic_rejects_an_invalid_data_context(self, test_topic_entity_tag, test_mod,  # noqa
+                                                            auth_headers):  # noqa
+        with TestClient(app) as client, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.atp_return_invalid_ids",
+                      return_value=["ATP:9999999"]):
+            response = client.post(url="/topic_entity_tag/validate", headers=auth_headers, json={
+                "created_by": VALIDATING_CURATOR, "reference_curie": test_topic_entity_tag.related_ref_curie,
+                "topic": "ATP:0000122", "mod_abbreviation": test_mod.new_mod_abbreviation,
+                "data_context": "ATP:9999999"})
+            assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+            assert "ATP:9999999" in response.json()["detail"]
+
     def test_validate_topic_for_a_named_owner_with_dates(self, test_topic_entity_tag, test_mod, db):  # noqa
         # SCRUM-6853: a service account records a verdict for a curator (created_by)
         # with the curator's own times. The earlier verdict is found by that owner,
@@ -4564,14 +4615,16 @@ class TestRevalidationOutcomeEmail:
 class TestDeprecatedExperimentallyStudiedDataContext:
     """SCRUM-6815: ATP:0000325 "experimentally studied data" was deprecated in the
     2026-10-30 ATP release, with no parent, and every MOD moved off it in one
-    cutover (DATA_CONTEXT_DEFAULTS, plus a backfill of the stored tags)."""
+    cutover (DATA_CONTEXT_DEFAULTS, plus a backfill of the stored tags). WB puts
+    ATP:0000406 experimentally studied data on every tag, topic-only ones included
+    (2026-12-04)."""
 
     @pytest.mark.parametrize("mod_abbreviation, has_entity, expected", [
         ("FB", False, "ATP:0000405"),
         ("FB", True, "ATP:0000405"),
         ("ZFIN", False, "ATP:0000405"),
         ("ZFIN", True, "ATP:0000406"),
-        ("WB", False, "ATP:0000405"),
+        ("WB", False, "ATP:0000406"),
         ("WB", True, "ATP:0000406"),
         ("SGD", False, "ATP:0000405"),
         ("SGD", True, "ATP:0000405"),
@@ -4587,12 +4640,15 @@ class TestDeprecatedExperimentallyStudiedDataContext:
         assert resolve_default_data_context(None, {"entity": "ZFIN:ZDB-GENE-990415-8"}, "ZFIN") == "ATP:0000406"
         assert resolve_default_data_context(None, {"entity": None}, "ZFIN") == "ATP:0000405"
 
-    def test_curator_validation_uses_experimental_data(self):
-        # one value for every MOD: ATP:0000405 is the same term as FB's and ZFIN's
-        # and now WB's topic tags, sits under the ATP:0000323 root that older WB topic tags
-        # carry, and ATP:0000406 sits under it
-        from agr_literature_service.api.crud.topic_entity_tag_crud import CURATOR_VALIDATION_DATA_CONTEXT
-        assert CURATOR_VALIDATION_DATA_CONTEXT == "ATP:0000405"
+    @pytest.mark.parametrize("mod_abbreviation, expected", [
+        ("WB", "ATP:0000406"), ("FB", "ATP:0000405"), ("ZFIN", "ATP:0000405"), ("SGD", "ATP:0000405"),
+        (None, "ATP:0000405"),
+    ])
+    def test_curator_validation_takes_the_mod_topic_default(self, mod_abbreviation, expected):
+        # a positive verdict validates only tags as general as itself or more, so it is as
+        # specific as the MOD's topic tags: WB's classifiers write ATP:0000406
+        from agr_literature_service.api.crud.topic_entity_tag_crud import curator_validation_data_context
+        assert curator_validation_data_context(mod_abbreviation) == expected
 
     @staticmethod
     def _source_for_mod(client, auth_headers, mod_abbreviation):  # noqa
@@ -4611,7 +4667,7 @@ class TestDeprecatedExperimentallyStudiedDataContext:
         return response.json()["tag_source_id"]
 
     @pytest.mark.parametrize("mod_abbreviation, expected", [("FB", "ATP:0000405"), ("ZFIN", "ATP:0000405"),
-                                                            ("WB", "ATP:0000405")])
+                                                            ("WB", "ATP:0000406")])
     def test_topic_tag_without_data_context_gets_the_mod_default(self, test_reference, auth_headers,  # noqa
                                                                  mod_abbreviation, expected):
         load_name_to_atp_and_relationships_mock()
