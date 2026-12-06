@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import List, Literal, Optional
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from .base_schemas import AuditedObjectModelSchema
 from .person_email_schemas import PersonEmailSchemaCreate, PersonEmailSchemaRelated
@@ -92,3 +92,31 @@ class PersonSchemaShow(AuditedObjectModelSchema):
     names: Optional[List["PersonNameSchemaRelated"]] = None
     notes: Optional[List["PersonNoteSchemaRelated"]] = None
     lab_persons: Optional[List["LaboratoryPersonSchemaRelated"]] = None
+
+
+class AuthorCandidatesRequest(BaseModel):
+    """Authors of one reference to suggest persons for (SCRUM-6571). ``limit`` caps the
+    candidates returned per author; the UI leaves it at its default."""
+    model_config = ConfigDict(extra="forbid")
+
+    author_ids: List[int] = Field(min_length=1, max_length=50)
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+class CandidateShow(BaseModel):
+    """One suggested person, with why it was suggested."""
+    person: PersonSchemaShow
+    reasons: List[str]
+    coauthor_papers: int
+    prior_links: int
+
+
+class AuthorCandidatesShow(BaseModel):
+    """An author's ranked candidates. candidate_total counts all that matched, before
+    ``limit``; name_frequency counts those listed because of their name (same surname,
+    and the same given initial or no given name), so it agrees with the list."""
+    author_id: int
+    candidates: List[CandidateShow]
+    candidate_total: int
+    name_frequency: int
+    warnings: List[str]

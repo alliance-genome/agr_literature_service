@@ -18,6 +18,7 @@ from agr_literature_service.api.models import (
     LaboratoryPersonModel,
 )
 from agr_literature_service.api.schemas import PersonSchemaCreate
+from agr_literature_service.api.crud import author_person_matching
 from agr_literature_service.api.crud.user_utils import map_to_user_id
 from agr_literature_service.global_utils import get_next_person_curie
 
@@ -350,6 +351,19 @@ def get_by_email(db: Session, email: str) -> Optional[PersonModel]:
     )
 
 
+def _person_show_options():
+    """Eager loads for returning whole person records (PersonSchemaShow) in a list."""
+    return (
+        selectinload(PersonModel.emails),
+        selectinload(PersonModel.institutions),
+        selectinload(PersonModel.cross_references),
+        selectinload(PersonModel.names),
+        selectinload(PersonModel.notes).options(
+            undefer(PersonNoteModel.internal), undefer(PersonNoteModel.obsolete)),
+        selectinload(PersonModel.lab_persons).selectinload(LaboratoryPersonModel.laboratory),
+    )
+
+
 def find_by_name(db: Session, name: str) -> List[PersonModel]:
     """
     Case-insensitive partial match on Person.display_name OR on
@@ -362,15 +376,7 @@ def find_by_name(db: Session, name: str) -> List[PersonModel]:
     return (
         db.query(PersonModel)
         .outerjoin(PersonNameModel, PersonNameModel.person_id == PersonModel.person_id)
-        .options(
-            selectinload(PersonModel.emails),
-            selectinload(PersonModel.institutions),
-            selectinload(PersonModel.cross_references),
-            selectinload(PersonModel.names),
-            selectinload(PersonModel.notes).options(
-                undefer(PersonNoteModel.internal), undefer(PersonNoteModel.obsolete)),
-            selectinload(PersonModel.lab_persons).selectinload(LaboratoryPersonModel.laboratory),
-        )
+        .options(*_person_show_options())
         .filter(
             or_(
                 PersonModel.display_name.ilike(pattern),
@@ -383,3 +389,26 @@ def find_by_name(db: Session, name: str) -> List[PersonModel]:
         .order_by(PersonModel.display_name.asc())
         .all()
     )
+
+
+def candidates_for_authors(db: Session, author_ids: List[int], limit: int = 20) -> List[Dict[str, Any]]:
+    """Ranked person suggestions for authors of one reference (SCRUM-6571), each with its
+    whole person record so the Biblio Person panel never fetches a candidate again.
+    An unknown author id or ids from several references is a 422."""
+    try:
+        ranked = author_person_matching.candidates_for_authors(db, author_ids, limit=limit)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+    person_ids = {c.person_id for r in ranked for c in r.candidates}
+    persons = {p.person_id: p for p in
+               db.query(PersonModel).options(*_person_show_options())
+               .filter(PersonModel.person_id.in_(person_ids)).all()} if person_ids else {}
+    return [{
+        "author_id": r.author_id,
+        "candidates": [{"person": persons[c.person_id], "reasons": c.reasons,
+                        "coauthor_papers": c.coauthor_papers, "prior_links": c.prior_links}
+                       for c in r.candidates],
+        "candidate_total": r.candidate_total,
+        "name_frequency": r.name_frequency,
+        "warnings": r.warnings,
+    } for r in ranked]

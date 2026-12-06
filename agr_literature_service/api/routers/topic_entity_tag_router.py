@@ -142,6 +142,9 @@ class ValidateTopicRequest(BaseModel):
     negated: bool = False
     note: Optional[str] = None
     species: Optional[str] = None
+    # SCRUM-6815: the verdict's data context, picked in the validation popup.
+    # Omitted, it is the MOD's topic-only default (ATP:0000406 for WB).
+    data_context: Optional[str] = None
     # SCRUM-6853: the AuditedObject fields, for a service account only. A curator's
     # own login already identifies the curator, and the dates are when it happens.
     created_by: Optional[str] = None
@@ -204,6 +207,7 @@ def validate_topic(request: ValidateTopicRequest,
             created_by=creator[1] if creator else None,
             date_created=_naive_utc(request.date_created),
             date_updated=_naive_utc(request.date_updated),
+            data_context=request.data_context,
         )
 
 

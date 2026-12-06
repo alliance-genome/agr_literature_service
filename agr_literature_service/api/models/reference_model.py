@@ -87,7 +87,10 @@ class ReferenceModel(Base, AuditedModel):
         nullable=True
     )
 
-    mod_referencetypes = relationship("ReferenceModReferencetypeAssociationModel")
+    # Deleting a reference deletes its MOD reference types. Without the cascade
+    # SQLAlchemy set their reference_id to NULL (the column is nullable and the
+    # foreign key is NO ACTION), leaving orphan rows (SCRUM-7037).
+    mod_referencetypes = relationship("ReferenceModReferencetypeAssociationModel", cascade="all, delete")
 
     mod_corpus_association = relationship(
         "ModCorpusAssociationModel",
