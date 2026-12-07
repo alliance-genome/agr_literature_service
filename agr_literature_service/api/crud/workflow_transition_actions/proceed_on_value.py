@@ -7,6 +7,28 @@ from agr_literature_service.api.crud.ateam_db_helpers import (
 )
 
 
+WORKFLOW_PROCESS_ROOT = "ATP:0000177"
+
+
+def _process_of(atp):
+    """The workflow process an ATP belongs to: its ancestor directly under "workflow process"
+    (ATP:0000177), or its parent when it is not under it.
+
+    A sub-task tag such as "gene extraction needed" sits under "entity extraction needed",
+    whose subtree holds only the "needed" tags. Keyed on that parent, the idempotency guard
+    below missed a reference whose extraction was already complete and queued every sub-task
+    again on a re-run, and the re-run's tags were stored next to the first run's (SCRUM-6602).
+    """
+    node = atp
+    while True:
+        parent = atp_get_parent(node)
+        if parent is None:
+            return atp_get_parent(atp)
+        if parent == WORKFLOW_PROCESS_ROOT:
+            return node
+        node = parent
+
+
 def proceed_on_value(db, current_workflow_tag_db_obj, args):
     """
     args: [0] should be what to check to see if the ATP should be added.
@@ -80,10 +102,12 @@ def _proceed_on_value(db, current_workflow_tag_db_obj, args):
         # legitimately seed several tags within the same process subtree (e.g. a
         # process "needed" tag plus its subtask "needed" tags), so tags added in
         # this same call must not count against one another.
+        process_of = {atp: _process_of(atp) for atp in atps_to_add}
+
         process_tags_cache: dict = {}
         preexisting_processes = set()
         for atp in atps_to_add:
-            process_atp_id = atp_get_parent(atp)
+            process_atp_id = process_of[atp]
             if process_atp_id not in process_tags_cache:
                 process_tags = (
                     atp_get_all_descendants(process_atp_id, include_self=True)
@@ -107,7 +131,7 @@ def _proceed_on_value(db, current_workflow_tag_db_obj, args):
             and obj.mod is current_workflow_tag_db_obj.mod
         }
         for atp in atps_to_add:
-            if atp_get_parent(atp) in preexisting_processes or atp in pending_tags:
+            if process_of[atp] in preexisting_processes or atp in pending_tags:
                 continue
             wtm = WorkflowTagModel(
                 reference=current_workflow_tag_db_obj.reference,
