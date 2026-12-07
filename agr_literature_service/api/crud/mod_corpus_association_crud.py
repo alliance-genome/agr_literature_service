@@ -15,7 +15,7 @@ from agr_literature_service.api.crud.cross_reference_crud import check_xref_and_
 from agr_literature_service.api.crud.topic_entity_tag_utils import delete_non_manual_tets, \
     delete_manual_tets, has_manual_tet
 from agr_literature_service.api.crud.workflow_tag_crud import transition_to_workflow_status, \
-    get_current_workflow_status, delete_workflow_tags
+    get_current_workflow_status, delete_workflow_tags, start_file_upload_workflow
 from agr_literature_service.api.models import ModCorpusAssociationModel, ReferenceModel, \
     ModModel, WorkflowTagModel
 from agr_literature_service.api.schemas import ModCorpusAssociationSchemaPost, \
@@ -123,9 +123,8 @@ def create(db: Session, mod_corpus_association: ModCorpusAssociationSchemaPost) 
     if "corpus" in mod_corpus_association_data and mod_corpus_association_data["corpus"] is True:
         check_xref_and_generate_mod_id(db, reference, mod_abbreviation)
         # Skip workflow transitions for Alliance MOD (no workflow transitions defined)
-        if mod_abbreviation != 'AGR' and get_current_workflow_status(
-                db, reference_curie, "ATP:0000140", mod_abbreviation) is None:
-            transition_to_workflow_status(db, reference_curie, mod_abbreviation, file_needed_tag_atp_id)
+        if mod_abbreviation != 'AGR':
+            start_file_upload_workflow(db, reference.reference_id, mod_abbreviation)
         if mod_abbreviation in CORPUS_ENTRY_TAGS:
             add_corpus_entry_workflow_tags(db, reference.reference_id, mod.mod_id, mod_abbreviation)
             db.commit()
@@ -182,10 +181,8 @@ def add_workflow_tags_on_patch_into_corpus(db: Session, mod_corpus_association_d
     patch moves into the MOD's corpus."""
     check_xref_and_generate_mod_id(db, reference_obj, mod_abbreviation)
     # Skip workflow transitions for Alliance MOD (no workflow transitions defined)
-    if mod_abbreviation != 'AGR' and get_current_workflow_status(
-            db, str(reference_obj.reference_id), "ATP:0000140",
-            mod_abbreviation=mod_abbreviation) is None:
-        transition_to_workflow_status(db, reference_obj.curie, mod_abbreviation, file_needed_tag_atp_id)
+    if mod_abbreviation != 'AGR':
+        start_file_upload_workflow(db, reference_obj.reference_id, mod_abbreviation)
     if mod_abbreviation in CORPUS_ENTRY_TAGS:
         add_corpus_entry_workflow_tags(db, mod_corpus_association_db_obj.reference_id,
                                        mod_corpus_association_db_obj.mod_id, mod_abbreviation)
@@ -418,10 +415,8 @@ def batch_update_corpus(db: Session, mod_corpus_association_ids: List[int],
             elif corpus is True and mca.corpus is not True:
                 check_xref_and_generate_mod_id(db, mca.reference, mod_abbreviation)
                 # Skip workflow transitions for Alliance MOD
-                if mod_abbreviation != 'AGR' and get_current_workflow_status(
-                        db, str(mca.reference_id), "ATP:0000140",
-                        mod_abbreviation=mod_abbreviation) is None:
-                    transition_to_workflow_status(db, reference_curie, mod_abbreviation, file_needed_tag_atp_id)
+                if mod_abbreviation != 'AGR':
+                    start_file_upload_workflow(db, mca.reference_id, mod_abbreviation)
                 # Add the MOD's corpus-entry workflow tags (ZFIN)
                 if mod_abbreviation in CORPUS_ENTRY_TAGS:
                     add_corpus_entry_workflow_tags(db, mca.reference_id, mca.mod_id, mod_abbreviation)

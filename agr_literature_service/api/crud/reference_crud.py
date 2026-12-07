@@ -38,8 +38,8 @@ from agr_literature_service.api.crud.workflow_tag_crud import (
     PATCHABLE_FIELDS as WORKFLOW_TAG_PATCHABLE_FIELDS,
     show as show_workflow_tag
 )
-from agr_literature_service.api.crud.workflow_tag_crud import transition_to_workflow_status, \
-    get_current_workflow_status, is_file_upload_blocked
+from agr_literature_service.api.crud.workflow_tag_crud import is_file_upload_blocked, \
+    start_file_upload_workflow
 from agr_literature_service.api.models import (
     AuthorModel,
     CrossReferenceModel,
@@ -78,8 +78,6 @@ from agr_literature_service.api.crud.person_crud import normalize_email
 from agr_literature_service.api.user import get_global_user_id
 
 logger = logging.getLogger(__name__)
-
-file_needed_tag_atp_id = "ATP:0000141"  # file needed
 
 
 def _extract_publication_year(reference: ReferenceModel) -> Optional[int]:
@@ -1745,9 +1743,7 @@ def add_to_corpus(db: Session, mod_abbreviation: str, reference_curie: str):  # 
             newly_added_mca = True
         if newly_added_mca:
             check_xref_and_generate_mod_id(db, reference, mod_abbreviation)
-            if get_current_workflow_status(db, reference_curie, "ATP:0000140",
-                                           mod_abbreviation) is None:
-                transition_to_workflow_status(db, reference_curie, mod_abbreviation, file_needed_tag_atp_id)
+            start_file_upload_workflow(db, reference.reference_id, mod_abbreviation)
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"Error adding {reference_curie} to {mod_abbreviation} corpus: {e}")
