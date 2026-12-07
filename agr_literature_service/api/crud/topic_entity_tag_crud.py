@@ -34,7 +34,7 @@ from agr_literature_service.api.models import (
 from agr_literature_service.api.models.ml_model_model import MLModel
 from agr_literature_service.api.models.topic_entity_tag_model import topic_entity_tag_validation
 from agr_literature_service.api.crud.workflow_tag_crud import get_current_workflow_status, \
-    transition_to_workflow_status, normalize_reference_identifier
+    transition_to_workflow_status, normalize_reference_identifier, start_file_upload_workflow
 from agr_literature_service.api.models.audited_model import (
     audited_columns_sql,
     get_default_user_value,
@@ -128,7 +128,6 @@ TET_SOURCE_CURIE_FIELDS = ['source_evidence_assertion']
 
 # workflow terms the TET paths set through transitions (SCRUM-6845)
 MANUAL_INDEXING_PROCESS_ATP = "ATP:0000273"
-FILE_NEEDED_ATP = "ATP:0000141"
 
 # SCRUM-6672: a curator's "no genetic data" verdict (negated "genetic data" topic) marks
 # the paper "won't manually index" with the curation tag "no genetic data", for these MODs.
@@ -712,7 +711,7 @@ def sync_no_genetic_data_verdict(db: Session, curie_or_reference_id: str, mod_ab
 
 def add_paper_to_mod_if_not_already(db: Session, reference_curie, reference_id, mod_abbreviation, mod_id,
                                     commit: bool = True):
-    """Put the reference in the MOD's corpus if it is not, and give it the 141 workflow tag.
+    """Put the reference in the MOD's corpus if it is not, and give it its first file upload state.
     ``commit=False`` flushes instead and leaves rolling back to the caller, which owns
     the transaction (create_tag, SCRUM-6851)."""
     try:
@@ -754,24 +753,9 @@ def add_paper_to_mod_if_not_already(db: Session, reference_curie, reference_id, 
             )
 
         if add_wft_141:
-            current_status = get_current_workflow_status(
-                db,
-                reference_curie,
-                "ATP:0000140",
-                mod_abbreviation,
-            )
-
-            if current_status is None:
-                # file upload -> file needed, which every MOD's transition table has (SCRUM-6845);
-                # the commit, or flush, is this function's own, below
-                transition_to_workflow_status(db, str(reference_id), mod_abbreviation, FILE_NEEDED_ATP,
-                                              commit=False)
-                logger.info(
-                    "Transitioned workflow status to ATP:0000141 "
-                    "(reference=%s, mod=%s)",
-                    reference_curie,
-                    mod_abbreviation,
-                )
+            # the first file upload state, from the files the paper already has (SCRUM-7044);
+            # the commit, or flush, is this function's own, below
+            start_file_upload_workflow(db, reference_id, mod_abbreviation, commit=False)
 
         if commit:
             db.commit()

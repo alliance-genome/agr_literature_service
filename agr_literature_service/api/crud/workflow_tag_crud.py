@@ -1415,6 +1415,40 @@ def reset_workflow_tags_after_deleting_main_pdf(db: Session, curie_or_reference_
     transition_to_workflow_status(db, str(reference_id), mod_abbreviation, new_atp_id, commit=False)
 
 
+def initial_file_upload_status(db: Session, reference_id: int, mod_id: int) -> str:
+    """The file upload state a MOD starts at when the paper enters its corpus, from the files the
+    paper already has for the MOD (a file with no MOD, from PMC, counts for every MOD): files
+    uploaded with a final main PDF, file upload in progress with any other file, else file needed.
+    user_submitted files never move the workflow, so they don't count."""
+    has_main_pdf, file_count = db.execute(text("""
+        SELECT coalesce(bool_or(rf.file_class = 'main' AND rf.pdf_type = 'pdf'
+                                AND rf.file_publication_status = 'final'), false),
+               count(*)
+        FROM referencefile rf, referencefile_mod rfm
+        WHERE rf.reference_id = :reference_id
+        AND rf.id = rfm.referencefile_id
+        AND (rfm.mod_id = :mod_id or rfm.mod_id is NULL)
+        AND rf.file_class != 'user_submitted'
+        """), {'reference_id': reference_id, 'mod_id': mod_id}).one()
+    if has_main_pdf:
+        return "ATP:0000134"  # files uploaded
+    if file_count:
+        return "ATP:0000139"  # file upload in progress
+    return "ATP:0000141"  # file needed
+
+
+def start_file_upload_workflow(db: Session, reference_id: int, mod_abbreviation: str,
+                               commit: bool = True) -> None:
+    """Give a MOD whose corpus the paper just entered its first file upload state (see
+    initial_file_upload_status), unless it already has one. Each state has a file upload -> state
+    row for every MOD with the same actions (SCRUM-6845)."""
+    if get_current_workflow_status(db, str(reference_id), "ATP:0000140", mod_abbreviation) is not None:
+        return
+    mod = db.query(ModModel).filter_by(abbreviation=mod_abbreviation).one()
+    transition_to_workflow_status(db, str(reference_id), mod_abbreviation,
+                                  initial_file_upload_status(db, reference_id, mod.mod_id), commit=commit)
+
+
 def get_field_and_status(atp):
     parts = atp.split()
     if parts[-1] in ('complete', 'failed', 'needed'):

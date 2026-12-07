@@ -91,7 +91,8 @@ class TestCreate:
             mod_abbreviation="ZFIN", reference_curie=ref.curie, corpus=True,
             mod_corpus_sort_source=ModCorpusSortSourceType.Mod_pubmed_search)
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id"), \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"):
+                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"), \
+                patch(f"{HELPERS}.start_file_upload_workflow"):
             new_id = mca_crud.create(db, payload)
         assert isinstance(new_id, int)
         tag = db.query(WorkflowTagModel).filter(
@@ -107,7 +108,8 @@ class TestCreate:
             mod_abbreviation="ZFIN", reference_curie=ref.curie, corpus=True,
             mod_corpus_sort_source=ModCorpusSortSourceType.Mod_pubmed_search)
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id"), \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"):
+                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"), \
+                patch(f"{HELPERS}.start_file_upload_workflow"):
             mca_crud.create(db, payload)
         tags = {t.workflow_tag_id for t in db.query(WorkflowTagModel).filter(
             WorkflowTagModel.reference_id == ref.reference_id).all()}
@@ -131,7 +133,8 @@ class TestCreate:
             mod_abbreviation="ZFIN", reference_curie=ref.curie, corpus=True,
             mod_corpus_sort_source=ModCorpusSortSourceType.Mod_pubmed_search)
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id"), \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"):
+                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"), \
+                patch(f"{HELPERS}.start_file_upload_workflow"):
             mca_crud.create(db, payload)
 
         tags = {t.workflow_tag_id for t in db.query(WorkflowTagModel).filter(
@@ -144,7 +147,8 @@ class TestCreate:
             mod_abbreviation=mod_abbreviation, reference_curie=ref.curie, corpus=True,
             mod_corpus_sort_source=ModCorpusSortSourceType.Mod_pubmed_search)
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id"), \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"):
+                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"), \
+                patch(f"{HELPERS}.start_file_upload_workflow"):
             mca_crud.create(db, payload)
         mod_id = db.query(ModModel.mod_id).filter(ModModel.abbreviation == mod_abbreviation).scalar()
         return {t.workflow_tag_id for t in db.query(WorkflowTagModel).filter(
@@ -163,7 +167,8 @@ class TestCreate:
             mod_abbreviation="SGD", reference_curie=ref.curie, corpus=True,
             mod_corpus_sort_source=ModCorpusSortSourceType.Mod_pubmed_search)
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id"), \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"):
+                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"), \
+                patch(f"{HELPERS}.start_file_upload_workflow"):
             mca_crud.create(db, payload)
         tag = db.query(WorkflowTagModel).filter(
             WorkflowTagModel.reference_id == ref.reference_id,
@@ -182,7 +187,8 @@ class TestCreate:
             mod_abbreviation="SGD", reference_curie=ref.curie, corpus=True,
             mod_corpus_sort_source=ModCorpusSortSourceType.Dqm_files)
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id"), \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"):
+                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"), \
+                patch(f"{HELPERS}.start_file_upload_workflow"):
             mca_crud.create(db, payload)
         curies = [x.curie for x in db.query(CrossReferenceModel).filter(
             CrossReferenceModel.reference_id == ref.reference_id,
@@ -275,7 +281,8 @@ class TestPatch:
         update = ModCorpusAssociationSchemaUpdate(corpus=True, **flags)
         with patch(ATP_MOCK, load_name_to_atp_and_relationships_mock), \
                 patch(f"{HELPERS}.check_xref_and_generate_mod_id"), \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"):
+                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"), \
+                patch(f"{HELPERS}.start_file_upload_workflow"):
             load_name_to_atp_and_relationships_mock()
             mca_crud.patch(db, mca.mod_corpus_association_id, update.model_dump(exclude_unset=True))
         return {t.workflow_tag_id for t in db.query(WorkflowTagModel).filter(
