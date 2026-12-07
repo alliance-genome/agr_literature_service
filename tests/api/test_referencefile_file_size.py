@@ -4,7 +4,7 @@ import gzip
 import hashlib
 import importlib.util
 import io
-import os
+import random
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -70,7 +70,9 @@ def test_reuploading_fills_the_size_of_an_older_row(db, paper):  # noqa
     assert row.file_size == len(content)
 
 
-@pytest.mark.parametrize("content", [b"", b"abc" * 1000, os.urandom(300_000)])
+# fixed data and explicit ids: pytest-xdist workers must collect identical test ids
+@pytest.mark.parametrize("content", [b"", b"abc" * 1000, random.Random(6867).randbytes(300_000)],
+                         ids=["empty", "compressible", "incompressible"])
 def test_size_from_the_gzip_trailer(content):
     gz = gzip.compress(content)
     assert script.size_from_gzip_trailer(gz[-4:], len(gz)) == len(content)
