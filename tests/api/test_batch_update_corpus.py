@@ -120,13 +120,12 @@ class TestBatchUpdateCorpus:
         db, mod, ref = wb_setup  # noqa
         mca = _make_mca(db, ref, mod, corpus=False)
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id") as check_xref, \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value=None), \
-                patch(f"{HELPERS}.transition_to_workflow_status") as transition:
+                patch(f"{HELPERS}.start_file_upload_workflow") as start_file_upload:
             results = mca_crud.batch_update_corpus(db, [mca.mod_corpus_association_id], corpus=True)
 
         assert results[0].success is True
         check_xref.assert_called_once()
-        transition.assert_called_once()
+        start_file_upload.assert_called_once_with(db, ref.reference_id, "WB")
 
         db.refresh(mca)
         assert mca.corpus is True
@@ -137,8 +136,7 @@ class TestBatchUpdateCorpus:
         db, mod, ref = wb_setup  # noqa
         mca = _make_mca(db, ref, mod, corpus=False)
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id"), \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value=None), \
-                patch(f"{HELPERS}.transition_to_workflow_status"):
+                patch(f"{HELPERS}.start_file_upload_workflow"):
             results = mca_crud.batch_update_corpus(db, [mca.mod_corpus_association_id], corpus=True)
         assert results[0].success is True
         tag = db.query(WorkflowTagModel).filter(
@@ -153,8 +151,7 @@ class TestBatchUpdateCorpus:
         ref = _make_reference(db, "AGRKB:101000000002")
         mca = _make_mca(db, ref, mod, corpus=False)
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id"), \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value=None), \
-                patch(f"{HELPERS}.transition_to_workflow_status"), \
+                patch(f"{HELPERS}.start_file_upload_workflow"), \
                 patch.dict(mca_crud.name_to_atp,
                            {"pre-indexing prioritization needed": "ATP:0000306",
                             "molecular probe classification needed": "ATP:0000380"},

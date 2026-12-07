@@ -26,7 +26,7 @@ from agr_literature_service.lit_processing.data_ingest.utils.author_person_statu
 from agr_literature_service.api.crud.utils.author_review import AUTHOR_REVIEW_MODS, AUTHOR_REVIEW_STATES, \
     AUTHOR_REVIEW_NEEDED, AUTHOR_REVIEW_COMPLETE
 from agr_literature_service.api.crud.workflow_tag_crud import get_workflow_tags_from_process, \
-    transition_to_workflow_status, get_current_workflow_status
+    transition_to_workflow_status, get_current_workflow_status, initial_file_upload_status
 from agr_literature_service.api.crud.reference_utils import get_reference
 
 batch_size_for_commit = 250
@@ -148,9 +148,11 @@ def add_file_needed_for_new_papers(db_session: Session, mod, curie_or_reference_
         for reference_id in reference_ids:
             if reference_id not in reference_ids_with_wft and reference_id not in fully_retracted_ids:
                 count += 1
-                transition_to_workflow_status(db_session, str(reference_id), mod, file_needed_tag_atp_id, transition_type)
+                # a paper that already has files (e.g. from PMC) starts past "file needed" (SCRUM-7044)
+                new_tag = initial_file_upload_status(db_session, int(reference_id), mod_id)
+                transition_to_workflow_status(db_session, str(reference_id), mod, new_tag, transition_type)
                 if logger:
-                    logger.info(f"{count} adding 'file_needed' tag for reference_id = {reference_id}")
+                    logger.info(f"{count} adding file upload tag {new_tag} for reference_id = {reference_id}")
             if count % batch_size_for_commit == 0:
                 db_session.commit()
                 # db_session.rollback()

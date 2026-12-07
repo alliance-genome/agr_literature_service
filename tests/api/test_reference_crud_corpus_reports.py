@@ -42,15 +42,14 @@ class TestAddToCorpus:
     def test_creates_new_corpus_association(self, seeded): # noqa
         db, ref = seeded  # noqa
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id") as check_xref, \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value=None), \
-                patch(f"{HELPERS}.transition_to_workflow_status") as transition:
+                patch(f"{HELPERS}.start_file_upload_workflow") as start_file_upload:
             reference_crud.add_to_corpus(db, "WB", ref.curie)
         mca = db.query(ModCorpusAssociationModel).filter_by(
             reference_id=ref.reference_id).first()
         assert mca is not None
         assert mca.corpus is True
         check_xref.assert_called_once()
-        transition.assert_called_once()
+        start_file_upload.assert_called_once_with(db, ref.reference_id, "WB")
 
     def test_flips_existing_association_to_true(self, seeded): # noqa
         db, ref = seeded  # noqa
@@ -60,8 +59,7 @@ class TestAddToCorpus:
             mod_corpus_sort_source=ModCorpusSortSourceType.Mod_pubmed_search))
         db.commit()
         with patch(f"{HELPERS}.check_xref_and_generate_mod_id"), \
-                patch(f"{HELPERS}.get_current_workflow_status", return_value="ATP:0000135"), \
-                patch(f"{HELPERS}.transition_to_workflow_status"):
+                patch(f"{HELPERS}.start_file_upload_workflow"):
             reference_crud.add_to_corpus(db, "WB", ref.curie)
         mca = db.query(ModCorpusAssociationModel).filter_by(
             reference_id=ref.reference_id).one()
