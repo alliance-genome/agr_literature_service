@@ -736,6 +736,23 @@ class TestProceedOnValueSameTransition:
         assert UNLISTED_NEEDED not in tags
 
     @patch("agr_literature_service.api.crud.workflow_transition_actions.proceed_on_value.get_workflow_tags_for_mod",
+           mock_get_workflow_tags_without_unlisted)
+    def test_rerun_does_not_requeue_sub_tasks_of_a_completed_process(self, db, auth_headers, test_mod,  # noqa
+                                                                     test_reference):  # noqa
+        # SCRUM-6602: the sub-task "needed" tags sit under the process's "needed" tag, and the complete
+        # tags elsewhere in the process. A guard keyed on the "needed" tag found nothing on a paper whose
+        # process was complete, so text conversion completing again queued every sub-task (and the
+        # explicitly named one) a second time, and the re-run's tags were stored next to the first run's.
+        mod, reference, trigger = self._setup(db, auth_headers, test_mod, test_reference)
+        for complete in ("ATP:0000169", "ATP:task1_complete", "ATP:task2_complete"):
+            db.add(WorkflowTagModel(reference=reference, mod=mod, workflow_tag_id=complete))
+        db.commit()
+        self._run_transition_actions(db, trigger)
+        tags = self._tags(db, reference, mod)
+        assert not {"ATP:0000166", "ATP:task1_needed", "ATP:task2_needed", UNLISTED_NEEDED} & set(tags)
+        assert {"ATP:0000169", "ATP:task1_complete", "ATP:task2_complete"} <= set(tags)
+
+    @patch("agr_literature_service.api.crud.workflow_transition_actions.proceed_on_value.get_workflow_tags_for_mod",
            mock_get_jobs_to_run)
     def test_tag_named_by_two_actions_is_added_once(self, db, auth_headers, test_mod, test_reference):  # noqa
         # a process and one of the children it expands to, named by two actions of the same transition, must
