@@ -1725,7 +1725,9 @@ class TestTopicEntityTag:
         A tag from an automated source is nobody's statement: its creator's tags validate it."""
         with TestClient(app) as client, \
                 patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_ancestors") as mock_get_ancestors, \
-                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_descendants") as mock_get_descendants:
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_descendants") as mock_get_descendants, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.map_curies_to_names",
+                      return_value={}):
             mock_get_ancestors.return_value = []
             mock_get_descendants.return_value = []
             author_source = {
