@@ -61,7 +61,7 @@ def test_fixture_tables_hold_the_test_hierarchy(db):  # noqa: F811
 
 def test_guard_refuses_a_database_without_the_ateam_tables(db):  # noqa: F811
     guard = _guard_revision()
-    assert guard.down_revision == '8a73f0666768'  # main's head: agent/person inheritance (SCRUM-6995)
+    assert guard.down_revision == '6e1f0b2c9d47'  # main's head: referencefile file size (SCRUM-6867)
     # the test database has the fixture tables but no renamed A-team person / reference
     assert guard.missing_ateam_tables(db.connection()) == ['ateam_reference', 'ateam_person']
 

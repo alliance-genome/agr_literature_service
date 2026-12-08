@@ -814,7 +814,8 @@ def has_null_mod_assoc(db, referencefile_id: int) -> bool:  # pragma: no cover
     return row is not None
 
 
-def insert_referencefile(db, reference_id: int, display_name: str, md5sum: str) -> int:  # pragma: no cover
+def insert_referencefile(db, reference_id: int, display_name: str, md5sum: str,  # pragma: no cover
+                         file_size: Optional[int] = None) -> int:
     x = ReferencefileModel(
         display_name=display_name,
         reference_id=reference_id,
@@ -824,6 +825,7 @@ def insert_referencefile(db, reference_id: int, display_name: str, md5sum: str) 
         file_extension=FILE_EXTENSION,
         pdf_type=PDF_TYPE,
         is_annotation=False,
+        file_size=file_size,
     )
     db.add(x)
     db.flush()
@@ -1309,12 +1311,14 @@ def main() -> None:  # noqa: C901  # pragma: no cover
     # Upload phase: gzip and upload each unique PDF once
     # Cache md5sum per PMCID so we don't recompute for duplicate reference_ids
     pmcid_to_md5: Dict[str, str] = {}
+    pmcid_to_size: Dict[str, int] = {}
 
     for norm_pmcid, r in pmcid_to_result.items():
         pdf_path = r["pdf_path"]
         md5sum = get_md5sum(pdf_path)
         r["md5sum"] = md5sum
         pmcid_to_md5[norm_pmcid] = md5sum
+        pmcid_to_size[norm_pmcid] = os.path.getsize(pdf_path)
 
         gz_path = gzip_file(pdf_path)
         if not gz_path:
@@ -1380,7 +1384,8 @@ def main() -> None:  # noqa: C901  # pragma: no cover
 
                 if info is None:
                     try:
-                        rf_id = insert_referencefile(db, reference_id, display_name, md5sum)
+                        rf_id = insert_referencefile(db, reference_id, display_name, md5sum,
+                                                     file_size=pmcid_to_size.get(norm_pmcid))
                         rf_info_cache[key] = RfInfo(
                             referencefile_id=rf_id,
                             file_class=FILE_CLASS,

@@ -19,7 +19,9 @@ enable_versioning()
 
 class ReferencefileModel(Base, AuditedModel):
     __tablename__ = "referencefile"
-    __versioned__: Dict = {}
+    # file_size follows from the file's content (md5sum), which never changes for a row, so it has
+    # no history worth keeping; excluding it also keeps the one-time backfill out of the version table
+    __versioned__: Dict = {"exclude": ["file_size"]}
     __table_args__ = (
         Index('idx_md5sum', 'md5sum', unique=False),
         Index('idx_reference_id_display_name', 'reference_id', 'display_name', 'file_extension', unique=True),
@@ -85,6 +87,13 @@ class ReferencefileModel(Base, AuditedModel):
         Boolean,
         unique=False,
         default=False
+    )
+
+    # size in bytes of the file as served (uncompressed; S3 holds it gzipped), SCRUM-6867;
+    # NULL until known
+    file_size = Column(
+        BigInteger,
+        nullable=True
     )
 
     referencefile_mods = relationship(

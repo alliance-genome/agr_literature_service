@@ -1793,7 +1793,8 @@ def insert_referencefile_mod_for_pmc(db_session: Session, pmid, file_name_with_s
         logger.info("PMID:" + pmid + ": pmc oa file = " + file_name_with_suffix + ": an error occurred when loading data into Referencefile_modtable: " + str(e))
 
 
-def insert_referencefile(db_session: Session, pmid, file_class, file_publication_status, file_name_with_suffix, reference_id, md5sum, logger):  # pragma: no cover
+def insert_referencefile(db_session: Session, pmid, file_class, file_publication_status, file_name_with_suffix, reference_id, md5sum, logger,  # pragma: no cover
+                         file_size=None):
 
     file_extension = file_name_with_suffix.split(".")[-1].lower()
     display_name = file_name_with_suffix.replace("." + file_extension, "")
@@ -1813,7 +1814,8 @@ def insert_referencefile(db_session: Session, pmid, file_class, file_publication
                                file_publication_status=file_publication_status,
                                file_extension=file_extension,
                                pdf_type=pdf_type,
-                               is_annotation=False)
+                               is_annotation=False,
+                               file_size=file_size)
         db_session.add(x)
         db_session.flush()
         db_session.refresh(x)

@@ -465,3 +465,118 @@ class TestAtpAncestorPerCurieFallback:
             assert helpers.atp_get_all_ancestors("ATP:0000002") == ["ATP:0000001"]
         finally:
             helpers.set_globals(*saved)
+
+
+class TestSearchEntityNames:
+    """SCRUM-7039: the autocomplete search of A-team entities (no A-team DB: the client is faked)."""
+
+    class FakeDB:
+        def __init__(self, rows):
+            self.rows = rows
+            self.calls = []
+
+        def search_entities(self, **kwargs):
+            self.calls.append(kwargs)
+            return self.rows
+
+    class FakeClient:
+        def __init__(self, db_methods, species=None, info=None, names=None):
+            self.db_methods = db_methods
+            self.species = species or []
+            self.info = info or []
+            self.names = names or {}
+            self.species_calls = []
+
+        def _get_db_methods(self):
+            return self.db_methods
+
+        def search_species(self, **kwargs):
+            self.species_calls.append(kwargs)
+            return self.species
+
+        def map_entity_curies_to_info(self, entity_type, entity_curies):
+            return self.info
+
+        def map_curies_to_names(self, category, curies):
+            return self.names
+
+    @staticmethod
+    def _gene(curie, symbol, matched=None):
+        return {"entity_curie": curie, "entity": matched or symbol, "symbol": symbol}
+
+    def test_gene_search_is_symbol_only_current_and_by_name(self, monkeypatch):
+        from agr_literature_service.api.crud import ateam_db_helpers
+        db = self.FakeDB([self._gene("WB:WBGene00000897", "daf-1"),
+                          self._gene("WB:WBGene00000906", "daf-10"),
+                          self._gene("WB:WBGene00146715", "Cbn-daf-16.1", "Cbn-daf-16")])
+        monkeypatch.setattr(ateam_db_helpers, "_get_client", lambda: self.FakeClient(db))
+        out = ateam_db_helpers.search_entity_names("gene", "daf-1", taxon="NCBITaxon:6239",
+                                                   curie_prefix="WB:WBGene", limit=2)
+        assert db.calls == [{"entity_type": "gene", "search_pattern": "daf-1", "taxon_curie": "NCBITaxon:6239",
+                             "limit": 3, "exclude_obsolete": True, "curie_prefix": "WB:WBGene",
+                             "order_by": "name", "symbol_only": True}]
+        assert out["more"] is True
+        assert [r["curie"] for r in out["results"]] == ["WB:WBGene00000897", "WB:WBGene00000906"]
+        assert out["results"][0] == {"curie": "WB:WBGene00000897", "name": "daf-1", "symbol": "daf-1",
+                                     "matched": "daf-1", "taxon": "NCBITaxon:6239"}
+
+    def test_synonym_match_keeps_the_symbol_as_name(self, monkeypatch):
+        from agr_literature_service.api.crud import ateam_db_helpers
+        db = self.FakeDB([self._gene("WB:WBGene00146715", "Cbn-daf-16.1", "Cbn-daf-16")])
+        monkeypatch.setattr(ateam_db_helpers, "_get_client", lambda: self.FakeClient(db))
+        out = ateam_db_helpers.search_entity_names("gene", "Cbn-daf-16", taxon="NCBITaxon:31234")
+        assert out == {"results": [{"curie": "WB:WBGene00146715", "name": "Cbn-daf-16.1",
+                                    "symbol": "Cbn-daf-16.1", "matched": "Cbn-daf-16",
+                                    "taxon": "NCBITaxon:31234"}], "more": False}
+
+    def test_species_search_carries_the_taxon(self, monkeypatch):
+        from agr_literature_service.api.crud import ateam_db_helpers
+        cli = self.FakeClient(self.FakeDB([]), species=[{"curie": "NCBITaxon:54126",
+                                                         "name": "Pristionchus pacificus"}])
+        monkeypatch.setattr(ateam_db_helpers, "_get_client", lambda: cli)
+        out = ateam_db_helpers.search_entity_names("species", "Pristionchus")
+        assert cli.species_calls == [{"species": "Pristionchus", "limit": 21, "exclude_obsolete": True,
+                                      "order_by": "name"}]
+        assert out["results"][0]["taxon"] == "NCBITaxon:54126"
+        assert out["results"][0]["name"] == "Pristionchus pacificus"
+
+    def test_curie_lookup_returns_the_current_entity(self, monkeypatch):
+        from agr_literature_service.api.crud import ateam_db_helpers
+        db = self.FakeDB([])
+        cli = self.FakeClient(db, info=[{"entity_curie": "WB:WBGene00000897", "is_obsolete": False}],
+                              names={"WB:WBGene00000897": "daf-1"})
+        monkeypatch.setattr(ateam_db_helpers, "_get_client", lambda: cli)
+        out = ateam_db_helpers.search_entity_names("gene", "WB:WBGene00000897", taxon="NCBITaxon:6239",
+                                                   curie_prefix="WB:WBGene")
+        assert out["results"] == [{"curie": "WB:WBGene00000897", "name": "daf-1", "symbol": "daf-1",
+                                   "matched": "daf-1", "taxon": None}]
+        assert db.calls == []
+
+    def test_obsolete_curie_falls_back_to_the_name_search(self, monkeypatch):
+        from agr_literature_service.api.crud import ateam_db_helpers
+        db = self.FakeDB([])
+        cli = self.FakeClient(db, info=[{"entity_curie": "WB:WBGene00000001", "is_obsolete": True}],
+                              names={"WB:WBGene00000001": "aap-1"})
+        monkeypatch.setattr(ateam_db_helpers, "_get_client", lambda: cli)
+        out = ateam_db_helpers.search_entity_names("gene", "WB:WBGene00000001", taxon="NCBITaxon:6239")
+        assert out == {"results": [], "more": False}
+        assert len(db.calls) == 1
+
+    def test_unsupported_type_and_missing_taxon_are_refused(self, monkeypatch):
+        from fastapi import HTTPException
+        from agr_literature_service.api.crud import ateam_db_helpers
+        monkeypatch.setattr(ateam_db_helpers, "_get_client", lambda: self.FakeClient(self.FakeDB([])))
+        with pytest.raises(HTTPException) as err:
+            ateam_db_helpers.search_entity_names("person", "Arnab")
+        assert err.value.status_code == 422
+        with pytest.raises(HTTPException) as err:
+            ateam_db_helpers.search_entity_names("gene", "daf-1")
+        assert err.value.status_code == 422
+
+    def test_empty_query_returns_nothing(self, monkeypatch):
+        from agr_literature_service.api.crud import ateam_db_helpers
+        db = self.FakeDB([self._gene("WB:WBGene00000897", "daf-1")])
+        monkeypatch.setattr(ateam_db_helpers, "_get_client", lambda: self.FakeClient(db))
+        assert ateam_db_helpers.search_entity_names("gene", "  ", taxon="NCBITaxon:6239") == \
+            {"results": [], "more": False}
+        assert db.calls == []

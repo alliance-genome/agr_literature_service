@@ -22,6 +22,7 @@ class ReferencefileSchemaPost(BaseModel):
     md5sum: str
     is_annotation: Optional[bool] = None
     mod_abbreviation: Optional[str] = None
+    file_size: Optional[int] = None
 
 
 class ReferencefileSchemaShow(AuditedObjectModelSchema):
@@ -40,6 +41,7 @@ class ReferencefileSchemaShow(AuditedObjectModelSchema):
     pdf_type: Optional[str] = None
     md5sum: str
     is_annotation: bool
+    file_size: Optional[int] = None
     referencefile_mods: Optional[List[ReferencefileModSchemaRelated]] = None
 
 
@@ -93,6 +95,8 @@ class ReferencefileSchemaRelated(AuditedObjectModelSchema):
     pdf_type: Optional[str] = None
     md5sum: str
     is_annotation: bool
+    # size in bytes of the file as served (uncompressed); None until known (SCRUM-6867)
+    file_size: Optional[int] = None
     referencefile_mods: Optional[List[ReferencefileModSchemaRelated]] = None
     # Upward lineage: the referencefile this one was derived from (nullable
     # when unresolved). Added to every derived file by show_all.
@@ -151,6 +155,7 @@ class ReferencefileByMd5MatchSchema(AuditedObjectModelSchema):
     pdf_type: Optional[str] = None
     md5sum: str
     is_annotation: bool
+    file_size: Optional[int] = None
     open_access: bool
     copyright_license_name: Optional[str] = None
     referencefile_mods: List[ReferencefileModSchemaRelated]
