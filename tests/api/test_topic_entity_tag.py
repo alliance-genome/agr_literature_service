@@ -1716,6 +1716,127 @@ class TestTopicEntityTag:
             assert response.json()["validation_by_author"] == "not_validated"
             assert response.json()["validation_by_professional_biocurator"] == "validation_conflict"
 
+    def test_validation_skips_self_validation(self, test_reference, test_mod, auth_headers, db):  # noqa
+        """SCRUM-7041: nobody validates their own statements. An ACKnowledge author's "no
+        data" topic tag must not validate the entity tag the same author removed in the same
+        save, and a revalidation of the reference doesn't bring the edge back. The same
+        author's tag from another source doesn't validate it either, nor do the tags of a
+        shared account such as unknown_author validate each other; another author's tag does.
+        A tag from an automated source is nobody's statement: its creator's tags validate it."""
+        with TestClient(app) as client, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_ancestors") as mock_get_ancestors, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_descendants") as mock_get_descendants, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.get_curie_to_name_from_all_tets",
+                      return_value={}):
+            mock_get_ancestors.return_value = []
+            mock_get_descendants.return_value = []
+            author_source = {
+                "source_evidence_assertion": "community curation",
+                "source_method": "ACKnowledge_form",
+                "validation_type": "author",
+                "description": "author from the ACKnowledge form",
+                "data_provider": "WB",
+                "secondary_data_provider_abbreviation": test_mod.new_mod_abbreviation
+            }
+            source_id = client.post(url="/tag_source", json=author_source,
+                                    headers=auth_headers).json()["tag_source_id"]
+            entity_tag = {
+                "reference_curie": test_reference.new_ref_curie,
+                "topic": "ATP:0000122",
+                "entity_type": "ATP:0000005",
+                "entity": "WB:WBGene00003001",
+                "entity_id_validation": "alliance",
+                "species": "NCBITaxon:6239",
+                "tag_source_id": source_id,
+                "negated": True,
+                "created_by": "WBPerson1",
+                "data_novelty": "ATP:0000334"
+            }
+            topic_tag = {
+                "reference_curie": test_reference.new_ref_curie,
+                "topic": "ATP:0000122",
+                "tag_source_id": source_id,
+                "negated": True,
+                "created_by": "WBPerson1",
+                "data_novelty": "ATP:0000334"
+            }
+            entity_tag_id = client.post(url="/topic_entity_tag/", json=entity_tag,
+                                        headers=auth_headers).json()["topic_entity_tag_id"]
+            topic_tag_id = client.post(url="/topic_entity_tag/", json=topic_tag,
+                                       headers=auth_headers).json()["topic_entity_tag_id"]
+
+            def validation(tag_id):
+                return client.get(f"/topic_entity_tag/{tag_id}", headers=auth_headers).json()
+
+            def edges():
+                return db.execute(text(
+                    "SELECT validated_topic_entity_tag_id, validating_topic_entity_tag_id "
+                    "FROM topic_entity_tag_validation "
+                    "WHERE validated_topic_entity_tag_id IN (:a, :b) "
+                    "OR validating_topic_entity_tag_id IN (:a, :b)"),
+                    {"a": entity_tag_id, "b": topic_tag_id}).fetchall()
+
+            # the new topic tag doesn't validate its author's existing entity tag ...
+            assert edges() == []
+            assert validation(entity_tag_id)["validation_by_author"] == "validated_right_self"
+            assert validation(topic_tag_id)["validation_by_author"] == "validated_right_self"
+
+            # ... nor does a rebuild of the reference's edges add the pair back
+            reference_id = db.query(ReferenceModel.reference_id).filter(
+                ReferenceModel.curie == test_reference.new_ref_curie).scalar()
+            revalidate_all_tags(curie_or_reference_id=str(reference_id), db=db)
+            db.expire_all()
+            assert edges() == []
+            assert validation(entity_tag_id)["validation_by_author"] == "validated_right_self"
+
+            # the same author's "no data" topic tag from another source doesn't validate it either
+            other_source_id = client.post(url="/tag_source",
+                                          json={**author_source, "source_method": "author_first_pass",
+                                                "description": "author first pass"},
+                                          headers=auth_headers).json()["tag_source_id"]
+            client.post(url="/topic_entity_tag/", json={**topic_tag, "tag_source_id": other_source_id},
+                        headers=auth_headers)
+            assert edges() == []
+            assert validation(entity_tag_id)["validation_by_author"] == "validated_right_self"
+
+            # another author's tag from the first source does
+            other_author_tag_id = client.post(url="/topic_entity_tag/",
+                                              json={**topic_tag, "created_by": "WBPerson2",
+                                                    "note": "another author", "force_insertion": True},
+                                              headers=auth_headers).json()["topic_entity_tag_id"]
+            assert (entity_tag_id, other_author_tag_id) in edges()
+            assert (entity_tag_id, topic_tag_id) not in edges()
+            assert validation(entity_tag_id)["validation_by_author"] == "validated_right"
+
+            # an automated tag by the same creator is validated by the author's topic tag
+            automated_source_id = client.post(url="/tag_source",
+                                              json={**author_source, "source_evidence_assertion": "ECO:0008021",
+                                                    "source_method": "abc_entity_extractor",
+                                                    "validation_type": None,
+                                                    "description": "entity extractor"},
+                                              headers=auth_headers).json()["tag_source_id"]
+            automated_tag_id = client.post(url="/topic_entity_tag/",
+                                           json={**entity_tag, "entity": "WB:WBGene00003003",
+                                                 "tag_source_id": automated_source_id},
+                                           headers=auth_headers).json()["topic_entity_tag_id"]
+            assert (automated_tag_id, topic_tag_id) in db.execute(text(
+                "SELECT validated_topic_entity_tag_id, validating_topic_entity_tag_id "
+                "FROM topic_entity_tag_validation "
+                "WHERE validated_topic_entity_tag_id = :a"), {"a": automated_tag_id}).fetchall()
+
+            # a shared account is one agent too: unknown_author's tags don't validate each other
+            unknown_entity_tag_id = client.post(url="/topic_entity_tag/",
+                                                json={**entity_tag, "entity": "WB:WBGene00003002",
+                                                      "created_by": "unknown_author"},
+                                                headers=auth_headers).json()["topic_entity_tag_id"]
+            unknown_topic_tag_id = client.post(url="/topic_entity_tag/",
+                                               json={**topic_tag, "created_by": "unknown_author",
+                                                     "note": "unknown author", "force_insertion": True},
+                                               headers=auth_headers).json()["topic_entity_tag_id"]
+            assert (unknown_entity_tag_id, unknown_topic_tag_id) not in db.execute(text(
+                "SELECT validated_topic_entity_tag_id, validating_topic_entity_tag_id "
+                "FROM topic_entity_tag_validation "
+                "WHERE validated_topic_entity_tag_id = :a"), {"a": unknown_entity_tag_id}).fetchall()
 
     def test_validate_generic_specific(self, test_topic_entity_tag, test_reference, test_mod, auth_headers, db): # noqa
         load_name_to_atp_and_relationships_mock()
@@ -1740,6 +1861,7 @@ class TestTopicEntityTag:
             auth_source_2_resp = client.post(url="/tag_source", json=author_source_2, headers=auth_headers)
             more_generic_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000009",  # more generic topic
                 "tag_source_id": auth_source_1_resp.json()["tag_source_id"],
                 "negated": False,
@@ -1747,6 +1869,7 @@ class TestTopicEntityTag:
             }
             more_generic_tag_2 = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator2",
                 "topic": "ATP:0000068",  # more generic topic
                 "tag_source_id": auth_source_1_resp.json()["tag_source_id"],
                 "negated": False,
@@ -1754,6 +1877,7 @@ class TestTopicEntityTag:
             }
             more_specific_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator3",
                 "topic": "ATP:0000084",  # made this more specific
                 "entity_type": "ATP:0000005",
                 "entity": "WB:WBGene00003001",
@@ -1765,6 +1889,7 @@ class TestTopicEntityTag:
             }
             more_specific_tag_2 = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator4",
                 "topic": "ATP:0000071",  # made this more specific
                 "entity_type": "ATP:0000005",
                 "entity": "WB:WBGene00003001",
@@ -2714,6 +2839,7 @@ class TestTopicEntityTag:
             # Create tag with existing data novelty
             existing_data_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000009",
                 "tag_source_id": curator_source_resp.json()["tag_source_id"],
                 "negated": False,
@@ -2725,6 +2851,7 @@ class TestTopicEntityTag:
             # Create tag with novel data novelty - should NOT validate existing data tag
             novel_data_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator2",
                 "topic": "ATP:0000079",  # more specific topic
                 "tag_source_id": curator_source_resp.json()["tag_source_id"],
                 "negated": False,
@@ -2776,6 +2903,7 @@ class TestTopicEntityTag:
             # Create tag with generic novel data novelty
             generic_novel_data_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000009",
                 "tag_source_id": curator_source_resp.json()["tag_source_id"],
                 "negated": False,
@@ -2787,6 +2915,7 @@ class TestTopicEntityTag:
             # Create tag with more specific novel data novelty - should validate generic
             specific_novel_data_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator2",
                 "topic": "ATP:0000079",  # more specific topic
                 "tag_source_id": curator_source_resp.json()["tag_source_id"],
                 "negated": False,
@@ -2849,6 +2978,7 @@ class TestTopicEntityTag:
             # Test Case 1: Positive specific topic + specific novelty validates positive generic topic + generic novelty
             generic_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000009",        # generic topic
                 "tag_source_id": curator_source_id,
                 "negated": False,
@@ -2859,6 +2989,7 @@ class TestTopicEntityTag:
 
             specific_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator2",
                 "topic": "ATP:0000079",        # specific topic
                 "tag_source_id": curator_source_id,
                 "negated": False,
@@ -2877,6 +3008,7 @@ class TestTopicEntityTag:
 
             positive_specific = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator3",
                 "topic": "ATP:0000079",        # specific topic
                 "tag_source_id": test_tag_source.new_source_id,
                 "negated": False,
@@ -2887,6 +3019,7 @@ class TestTopicEntityTag:
 
             negative_specific = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator4",
                 "topic": "ATP:0000079",        # same specific topic
                 "tag_source_id": curator_source_id,
                 "negated": True,
@@ -2935,6 +3068,7 @@ class TestTopicEntityTag:
             # Create tag with existing data novelty
             existing_data_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000009",
                 "tag_source_id": source_id,
                 "negated": False,
@@ -2946,6 +3080,7 @@ class TestTopicEntityTag:
             # Create tag with novel data novelty - should NOT validate existing data tag
             novel_data_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator2",
                 "topic": "ATP:0000079",        # more specific topic (normally would validate)
                 "tag_source_id": source_id,
                 "negated": False,
@@ -2992,6 +3127,7 @@ class TestTopicEntityTag:
             # Scenario: Generic topic + root novelty should be validated by specific topic + specific novelty
             root_novelty_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000009",        # generic topic
                 "tag_source_id": source_id,
                 "negated": False,
@@ -3002,6 +3138,7 @@ class TestTopicEntityTag:
 
             specific_both_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator2",
                 "topic": "ATP:0000079",        # specific topic
                 "tag_source_id": source_id,
                 "negated": False,
@@ -3022,6 +3159,7 @@ class TestTopicEntityTag:
             # This tests hierarchy mismatch - should they validate?
             specific_topic_generic_novelty = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator3",
                 "topic": "ATP:0000079",        # specific topic
                 "tag_source_id": source_id,
                 "negated": False,
@@ -3032,6 +3170,7 @@ class TestTopicEntityTag:
 
             generic_topic_specific_novelty = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator4",
                 "topic": "ATP:0000009",        # generic topic
                 "tag_source_id": source_id,
                 "negated": False,
@@ -3150,6 +3289,7 @@ class TestTopicEntityTag:
             # Test 1: Generic novel data validates by specific novel data
             generic_novel_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000009",
                 "tag_source_id": source_id,
                 "negated": False,
@@ -3160,6 +3300,7 @@ class TestTopicEntityTag:
 
             specific_novel_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator2",
                 "topic": "ATP:0000079",  # more specific topic
                 "tag_source_id": source_id,
                 "negated": False,
@@ -3176,6 +3317,7 @@ class TestTopicEntityTag:
             # Test 2: Novel data root validates all novel subtypes
             root_novel_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator3",
                 "topic": "ATP:0000009",
                 "tag_source_id": source_id,
                 "negated": False,
@@ -3194,6 +3336,7 @@ class TestTopicEntityTag:
             # Test 3: Cross-branch validation should fail
             existing_novel_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator4",
                 "topic": "ATP:0000009",
                 "tag_source_id": source_id,
                 "negated": False,
@@ -3241,6 +3384,7 @@ class TestTopicEntityTag:
             # Test entity-only tag (topic == entity_type) with novel data
             entity_only_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000005",       # entity type (gene)
                 "entity_type": "ATP:0000005",  # same as topic (pure entity-only)
                 "entity": "WB:WBGene00003001",
@@ -3256,6 +3400,7 @@ class TestTopicEntityTag:
             # Mixed topic+entity tag that should validate the entity-only tag
             mixed_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator2",
                 "topic": "ATP:0000079",       # specific topic (different from entity_type)
                 "entity_type": "ATP:0000005",  # same entity type
                 "entity": "WB:WBGene00003001",  # same entity
@@ -3331,6 +3476,7 @@ class TestTopicEntityTag:
             # Tag A: Generic tag that will be validated
             tag_a_generic = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000009",  # Generic topic (phenotype)
                 "entity_type": "ATP:0000005",
                 "entity": "WB:WBGene00003001",
@@ -3350,6 +3496,7 @@ class TestTopicEntityTag:
             # Tag B: Specific tag that validates Tag A
             tag_b_specific = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator2",
                 "topic": "ATP:0000079",  # More specific topic (genetic phenotype)
                 "entity_type": "ATP:0000005",
                 "entity": "WB:WBGene00003001",
@@ -3370,6 +3517,7 @@ class TestTopicEntityTag:
             # Tag C: Another specific tag that also validates Tag A
             tag_c_specific = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator3",
                 "topic": "ATP:0000082",  # different specific topic (RNAi phenotype)
                 "entity_type": "ATP:0000005",
                 "entity": "WB:WBGene00003001",
@@ -3473,6 +3621,7 @@ class TestTopicEntityTag:
             # Tag A: Generic tag
             tag_a = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000009",  # Generic topic (phenotype)
                 "entity_type": "ATP:0000005",
                 "entity": "WB:WBGene00003001",
@@ -3807,6 +3956,7 @@ class TestTopicEntityTag:
             # Create first tag: negated from automated source (not validating other tags)
             first_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator1",
                 "topic": "ATP:0000009",
                 "species": "NCBITaxon:6239",
                 "tag_source_id": automated_source_id,
@@ -3830,6 +3980,7 @@ class TestTopicEntityTag:
             # Create second tag: positive from professional biocurator (validating)
             second_tag = {
                 "reference_curie": test_reference.new_ref_curie,
+                "created_by": "curator2",
                 "topic": "ATP:0000009",  # Same topic
                 "species": "NCBITaxon:6239",
                 "tag_source_id": curator_source_id,
@@ -4271,9 +4422,10 @@ class TestRevalidationInvariants:
         })
         return resp.json()["tag_source_id"]
 
-    def _tag(self, client, headers, reference_curie, source_id, topic, negated):
+    def _tag(self, client, headers, reference_curie, source_id, topic, negated, created_by="curator1"):
         resp = client.post(url="/topic_entity_tag/", headers=headers, json={
             "reference_curie": reference_curie,
+            "created_by": created_by,
             "topic": topic,
             "entity_type": "ATP:0000005",
             "entity": "WB:WBGene00003001",
@@ -4312,9 +4464,10 @@ class TestRevalidationInvariants:
         """
         if source_id is None:
             source_id = self._curator_source(client, headers, mod)
-        self._tag(client, headers, reference_curie, source_id, "ATP:0000009", False)
-        self._tag(client, headers, reference_curie, source_id, "ATP:0000079", False)
-        self._tag(client, headers, reference_curie, source_id, "ATP:0000082", True)
+        # SCRUM-7041: three curators, since nobody validates their own tags
+        self._tag(client, headers, reference_curie, source_id, "ATP:0000009", False, "curator1")
+        self._tag(client, headers, reference_curie, source_id, "ATP:0000079", False, "curator2")
+        self._tag(client, headers, reference_curie, source_id, "ATP:0000082", True, "curator3")
         return source_id
 
     def _patched(self):
