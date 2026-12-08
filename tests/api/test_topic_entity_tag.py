@@ -1726,7 +1726,7 @@ class TestTopicEntityTag:
         with TestClient(app) as client, \
                 patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_ancestors") as mock_get_ancestors, \
                 patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_descendants") as mock_get_descendants, \
-                patch("agr_literature_service.api.crud.topic_entity_tag_utils.map_curies_to_names",
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.get_curie_to_name_from_all_tets",
                       return_value={}):
             mock_get_ancestors.return_value = []
             mock_get_descendants.return_value = []
