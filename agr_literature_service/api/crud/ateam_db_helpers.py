@@ -206,6 +206,97 @@ def get_or_create_species(taxon_id: str) -> JSONResponse:
     return JSONResponse(content=jsonable_encoder(data))
 
 
+# SCRUM-7039: the entity types search_entity_names serves, with the A-team entity type each one
+# searches; species and disease are ontology terms, searched by search_species and
+# search_disease_terms instead
+AUTOCOMPLETE_ENTITY_TYPES = {"gene": "gene", "allele": "allele", "agm": "agm",
+                             "species": "species", "disease": "disease"}
+
+
+def _lookup_entity_curie(entity_type: str, curie: str, curie_prefix: Optional[str]) -> List[dict]:
+    """the current entity with this CURIE, as a one-item search result; empty when it is unknown,
+    obsolete or outside curie_prefix"""
+    if curie_prefix and not curie.startswith(curie_prefix):
+        return []
+    cli = _get_client()
+    if entity_type in ("species", "disease"):
+        term_type = "NCBITaxonTerm" if entity_type == "species" else "DOTerm"
+        session = cli._get_db_methods()._create_session()
+        try:
+            row = session.execute(text(
+                "SELECT curie, name FROM ontologyterm WHERE curie = :curie AND ontologytermtype = :term_type "
+                "AND obsolete = false"), {"curie": curie, "term_type": term_type}).first()
+        except Exception as e:
+            raise AGRAPIError(f"Database query failed: {e}")
+        finally:
+            session.close()
+        if row is None or not row[1]:
+            return []
+        return [{"curie": row[0], "name": row[1], "symbol": None, "matched": row[1],
+                 "taxon": row[0] if entity_type == "species" else None}]
+    info = cli.map_entity_curies_to_info(entity_type=entity_type, entity_curies=[curie]) or []
+    if not any(row["entity_curie"] == curie and not row["is_obsolete"] for row in info):
+        return []
+    name = cli.map_curies_to_names(entity_type, [curie]).get(curie)
+    if not name:
+        return []
+    return [{"curie": curie, "name": name, "symbol": name, "matched": name, "taxon": None}]
+
+
+def search_entity_names(entity_type: str, query: str, taxon: Optional[str] = None,
+                        curie_prefix: Optional[str] = None, limit: int = 20) -> dict:
+    """Autocomplete search of current A-team entities (SCRUM-7039).
+
+    Genes and alleles match on their symbol and synonyms only, AGMs on their name and synonyms,
+    species and diseases on their name (diseases also on synonyms). Results are ordered exact
+    match, then starts with, then contains, alphabetically within each. A query holding a CURIE
+    (e.g. WB:WBGene00000897) returns that entity alone, when it is current.
+
+    Returns {"results": [{curie, name, symbol, matched, taxon}], "more": bool}: name is the
+    entity's display name (its symbol for genes and alleles), matched the text the query
+    matched (a synonym, or the name itself), taxon the entity's NCBITaxon CURIE when known
+    (the searched taxon for genes, alleles and AGMs, the taxon itself for species, None for
+    diseases and CURIE lookups), more whether there are matches past the limit.
+    """
+    entity_type = (entity_type or "").lower()
+    if entity_type not in AUTOCOMPLETE_ENTITY_TYPES:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail=f"Unsupported entity type '{entity_type}': use one of "
+                                   f"{', '.join(AUTOCOMPLETE_ENTITY_TYPES)}")
+    query = (query or "").strip()
+    if not query:
+        return {"results": [], "more": False}
+    if entity_type in ("gene", "allele", "agm") and not taxon:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail=f"A taxon is required to search {entity_type} names")
+    cli = _get_client()
+    try:
+        if ":" in query and " " not in query:
+            looked_up = _lookup_entity_curie(entity_type, query, curie_prefix)
+            if looked_up:
+                return {"results": looked_up, "more": False}
+        results: List[dict]
+        if entity_type == "species":
+            rows = cli.search_species(species=query, limit=limit + 1, exclude_obsolete=True, order_by="name")
+            results = [{"curie": r["curie"], "name": r["name"], "symbol": None, "matched": r["name"],
+                        "taxon": r["curie"]} for r in rows
+                       if not curie_prefix or r["curie"].startswith(curie_prefix)]
+        elif entity_type == "disease":
+            terms = cli.search_disease_terms(term=query, limit=limit + 1)
+            results = [{"curie": t.curie, "name": t.name, "symbol": None, "matched": t.name, "taxon": None}
+                       for t in terms if not curie_prefix or t.curie.startswith(curie_prefix)]
+        else:
+            rows = cli._get_db_methods().search_entities(
+                entity_type=AUTOCOMPLETE_ENTITY_TYPES[entity_type], search_pattern=query, taxon_curie=taxon,
+                limit=limit + 1, exclude_obsolete=True, curie_prefix=curie_prefix, order_by="name",
+                symbol_only=True)
+            results = [{"curie": r["entity_curie"], "name": r["symbol"] or r["entity"], "symbol": r["symbol"],
+                        "matched": r["entity"], "taxon": taxon} for r in rows]
+    except AGRAPIError as e:
+        raise HTTPException(status_code=502, detail=f"{entity_type} search failed: {e}")
+    return {"results": results[:limit], "more": len(results) > limit}
+
+
 def search_ancestors_or_descendants(ontology_node: str, ancestors_or_descendants: str) -> List[str]:
     """
     Return a list of ancestor or descendant curies for the given ontology node.

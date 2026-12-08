@@ -1,6 +1,6 @@
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Depends, Security
+from fastapi import APIRouter, Body, Depends, Query, Security
 from sqlalchemy.orm import Session
 
 from agr_literature_service.api import database
@@ -67,6 +67,21 @@ def term_details(curies: List[str] = Body(..., embed=True),
 def search_species(species: str,
                    user: Optional[Dict[str, Any]] = Security(get_authenticated_user)):
     return ateam_db_helpers.search_species(species)
+
+
+@router.get('/search_entity/{entity_type}/{query:path}',
+            status_code=200)
+def search_entity(entity_type: str,
+                  query: str,
+                  taxon: Optional[str] = Query(None, description="NCBITaxon CURIE, required for gene, allele "
+                                                                 "and agm"),
+                  curie_prefix: Optional[str] = Query(None, description="only entities whose CURIE starts "
+                                                                        "with this, e.g. WB:WBGene"),
+                  limit: int = Query(20, ge=1, le=100),
+                  user: Optional[Dict[str, Any]] = Security(get_authenticated_user)):
+    """Autocomplete search of current A-team genes, alleles, AGMs, species and diseases (SCRUM-7039)"""
+    return ateam_db_helpers.search_entity_names(entity_type, query, taxon=taxon, curie_prefix=curie_prefix,
+                                                limit=limit)
 
 
 @router.get('/get_or_create_species/{taxon_id}',
