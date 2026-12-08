@@ -1802,7 +1802,7 @@ class TestTopicEntityTag:
             # another author's tag from the first source does
             other_author_tag_id = client.post(url="/topic_entity_tag/",
                                               json={**topic_tag, "created_by": "WBPerson2",
-                                                    "note": "another author"},
+                                                    "note": "another author", "force_insertion": True},
                                               headers=auth_headers).json()["topic_entity_tag_id"]
             assert (entity_tag_id, other_author_tag_id) in edges()
             assert (entity_tag_id, topic_tag_id) not in edges()
@@ -1831,7 +1831,7 @@ class TestTopicEntityTag:
                                                 headers=auth_headers).json()["topic_entity_tag_id"]
             unknown_topic_tag_id = client.post(url="/topic_entity_tag/",
                                                json={**topic_tag, "created_by": "unknown_author",
-                                                     "note": "unknown author"},
+                                                     "note": "unknown author", "force_insertion": True},
                                                headers=auth_headers).json()["topic_entity_tag_id"]
             assert (unknown_entity_tag_id, unknown_topic_tag_id) not in db.execute(text(
                 "SELECT validated_topic_entity_tag_id, validating_topic_entity_tag_id "
