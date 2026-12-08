@@ -1716,6 +1716,125 @@ class TestTopicEntityTag:
             assert response.json()["validation_by_author"] == "not_validated"
             assert response.json()["validation_by_professional_biocurator"] == "validation_conflict"
 
+    def test_validation_skips_self_validation(self, test_reference, test_mod, auth_headers, db):  # noqa
+        """SCRUM-7041: nobody validates their own statements. An ACKnowledge author's "no
+        data" topic tag must not validate the entity tag the same author removed in the same
+        save, and a revalidation of the reference doesn't bring the edge back. The same
+        author's tag from another source doesn't validate it either, nor do the tags of a
+        shared account such as unknown_author validate each other; another author's tag does.
+        A tag from an automated source is nobody's statement: its creator's tags validate it."""
+        with TestClient(app) as client, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_ancestors") as mock_get_ancestors, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_descendants") as mock_get_descendants:
+            mock_get_ancestors.return_value = []
+            mock_get_descendants.return_value = []
+            author_source = {
+                "source_evidence_assertion": "community curation",
+                "source_method": "ACKnowledge_form",
+                "validation_type": "author",
+                "description": "author from the ACKnowledge form",
+                "data_provider": "WB",
+                "secondary_data_provider_abbreviation": test_mod.new_mod_abbreviation
+            }
+            source_id = client.post(url="/tag_source", json=author_source,
+                                    headers=auth_headers).json()["tag_source_id"]
+            entity_tag = {
+                "reference_curie": test_reference.new_ref_curie,
+                "topic": "ATP:0000122",
+                "entity_type": "ATP:0000005",
+                "entity": "WB:WBGene00003001",
+                "entity_id_validation": "alliance",
+                "species": "NCBITaxon:6239",
+                "tag_source_id": source_id,
+                "negated": True,
+                "created_by": "WBPerson20688",
+                "data_novelty": "ATP:0000334"
+            }
+            topic_tag = {
+                "reference_curie": test_reference.new_ref_curie,
+                "topic": "ATP:0000122",
+                "tag_source_id": source_id,
+                "negated": True,
+                "created_by": "WBPerson20688",
+                "data_novelty": "ATP:0000334"
+            }
+            entity_tag_id = client.post(url="/topic_entity_tag/", json=entity_tag,
+                                        headers=auth_headers).json()["topic_entity_tag_id"]
+            topic_tag_id = client.post(url="/topic_entity_tag/", json=topic_tag,
+                                       headers=auth_headers).json()["topic_entity_tag_id"]
+
+            def validation(tag_id):
+                return client.get(f"/topic_entity_tag/{tag_id}", headers=auth_headers).json()
+
+            def edges():
+                return db.execute(text(
+                    "SELECT validated_topic_entity_tag_id, validating_topic_entity_tag_id "
+                    "FROM topic_entity_tag_validation "
+                    "WHERE validated_topic_entity_tag_id IN (:a, :b) "
+                    "OR validating_topic_entity_tag_id IN (:a, :b)"),
+                    {"a": entity_tag_id, "b": topic_tag_id}).fetchall()
+
+            # the new topic tag doesn't validate its author's existing entity tag ...
+            assert edges() == []
+            assert validation(entity_tag_id)["validation_by_author"] == "validated_right_self"
+            assert validation(topic_tag_id)["validation_by_author"] == "validated_right_self"
+
+            # ... nor does a rebuild of the reference's edges add the pair back
+            reference_id = db.query(ReferenceModel.reference_id).filter(
+                ReferenceModel.curie == test_reference.new_ref_curie).scalar()
+            revalidate_all_tags(curie_or_reference_id=str(reference_id), db=db)
+            db.expire_all()
+            assert edges() == []
+            assert validation(entity_tag_id)["validation_by_author"] == "validated_right_self"
+
+            # the same author's "no data" topic tag from another source doesn't validate it either
+            other_source_id = client.post(url="/tag_source",
+                                          json={**author_source, "source_method": "author_first_pass",
+                                                "description": "author first pass"},
+                                          headers=auth_headers).json()["tag_source_id"]
+            client.post(url="/topic_entity_tag/", json={**topic_tag, "tag_source_id": other_source_id},
+                        headers=auth_headers)
+            assert edges() == []
+            assert validation(entity_tag_id)["validation_by_author"] == "validated_right_self"
+
+            # another author's tag from the first source does
+            other_author_tag_id = client.post(url="/topic_entity_tag/",
+                                              json={**topic_tag, "created_by": "WBPerson20689",
+                                                    "note": "another author"},
+                                              headers=auth_headers).json()["topic_entity_tag_id"]
+            assert (entity_tag_id, other_author_tag_id) in edges()
+            assert (entity_tag_id, topic_tag_id) not in edges()
+            assert validation(entity_tag_id)["validation_by_author"] == "validated_right"
+
+            # an automated tag by the same creator is validated by the author's topic tag
+            automated_source_id = client.post(url="/tag_source",
+                                              json={**author_source, "source_evidence_assertion": "ECO:0008021",
+                                                    "source_method": "abc_entity_extractor",
+                                                    "validation_type": None,
+                                                    "description": "entity extractor"},
+                                              headers=auth_headers).json()["tag_source_id"]
+            automated_tag_id = client.post(url="/topic_entity_tag/",
+                                           json={**entity_tag, "entity": "WB:WBGene00003003",
+                                                 "tag_source_id": automated_source_id},
+                                           headers=auth_headers).json()["topic_entity_tag_id"]
+            assert (automated_tag_id, topic_tag_id) in db.execute(text(
+                "SELECT validated_topic_entity_tag_id, validating_topic_entity_tag_id "
+                "FROM topic_entity_tag_validation "
+                "WHERE validated_topic_entity_tag_id = :a"), {"a": automated_tag_id}).fetchall()
+
+            # a shared account is one agent too: unknown_author's tags don't validate each other
+            unknown_entity_tag_id = client.post(url="/topic_entity_tag/",
+                                                json={**entity_tag, "entity": "WB:WBGene00003002",
+                                                      "created_by": "unknown_author"},
+                                                headers=auth_headers).json()["topic_entity_tag_id"]
+            unknown_topic_tag_id = client.post(url="/topic_entity_tag/",
+                                               json={**topic_tag, "created_by": "unknown_author",
+                                                     "note": "unknown author"},
+                                               headers=auth_headers).json()["topic_entity_tag_id"]
+            assert (unknown_entity_tag_id, unknown_topic_tag_id) not in db.execute(text(
+                "SELECT validated_topic_entity_tag_id, validating_topic_entity_tag_id "
+                "FROM topic_entity_tag_validation "
+                "WHERE validated_topic_entity_tag_id = :a"), {"a": unknown_entity_tag_id}).fetchall()
 
     def test_validate_generic_specific(self, test_topic_entity_tag, test_reference, test_mod, auth_headers, db): # noqa
         load_name_to_atp_and_relationships_mock()
