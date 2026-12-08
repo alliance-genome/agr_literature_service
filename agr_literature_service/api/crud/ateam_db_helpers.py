@@ -338,6 +338,8 @@ def _fetch_atp_names(missing_curies: List[str]) -> None:
         curie_to_name = cli.get_ontology_terms(missing_curies)
         ontology_term: OntologyTermResult
         for curie, ontology_term in (curie_to_name or {}).items():
+            if not ontology_term.name:
+                continue  # a term with no name (e.g. obsolete ATP:0000325) is no name: SCRUM-7094
             atp_to_name[curie] = ontology_term.name
             name_to_atp[ontology_term.name] = curie
     except Exception as e:
@@ -368,6 +370,8 @@ def _fetch_atp_names_for_curie_list(curies: List[str]) -> None:
         """).bindparams(bindparam("curies", expanding=True))
         rows = session.execute(sql, {"curies": [c.upper() for c in missing]}).fetchall()
         for curie, name in rows:
+            if not name:
+                continue  # a term with no name (e.g. obsolete ATP:0000325) is no name: SCRUM-7094
             atp_to_name[curie] = name
             name_to_atp[name] = curie
     except Exception as e:
@@ -387,7 +391,9 @@ def map_curies_to_names(category: str, curies: Iterable[str]) -> Dict[str, str]:
     if cat_norm in {"atpterm", "atp"} or cat_raw.upper().startswith("ATP:"):
         _ensure_atp_loaded()
         _fetch_atp_names_for_curie_list(curie_list)
-        return {c: atp_to_name.get(c, c) for c in curie_list}
+        # `or c`, not get(c, c): a name cached as None or '' must also fall back to the curie,
+        # since callers return this as Dict[str, str] (SCRUM-7094)
+        return {c: atp_to_name.get(c) or c for c in curie_list}
 
     # Non-ATP
     cli = _get_client()
