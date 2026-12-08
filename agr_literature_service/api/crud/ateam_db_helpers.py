@@ -581,6 +581,8 @@ def _fetch_atp_names(missing_curies: List[str]) -> None:
         return
     try:
         for curie, name in _sql_atp_names(missing_curies).items():
+            if not name:
+                continue  # a term with no name (e.g. obsolete ATP:0000325) is no name: SCRUM-7094
             atp_to_name[curie] = name
             name_to_atp[name] = curie
     except Exception as e:
@@ -602,6 +604,8 @@ def _fetch_atp_names_for_curie_list(curies: List[str]) -> None:
               AND UPPER(curie) IN :curies
         """).bindparams(bindparam("curies", expanding=True)), {"curies": [c.upper() for c in missing]})
         for curie, name in rows:
+            if not name:
+                continue  # a term with no name (e.g. obsolete ATP:0000325) is no name: SCRUM-7094
             atp_to_name[curie] = name
             name_to_atp[name] = curie
     except Exception as e:
@@ -619,7 +623,9 @@ def map_curies_to_names(category: str, curies: Iterable[str]) -> Dict[str, str]:
     if cat_norm in {"atpterm", "atp"} or cat_raw.upper().startswith("ATP:"):
         _ensure_atp_loaded()
         _fetch_atp_names_for_curie_list(curie_list)
-        return {c: atp_to_name.get(c, c) for c in curie_list}
+        # `or c`, not get(c, c): a name cached as None or '' must also fall back to the curie,
+        # since callers return this as Dict[str, str] (SCRUM-7094)
+        return {c: atp_to_name.get(c) or c for c in curie_list}
 
     # Non-ATP
     try:
