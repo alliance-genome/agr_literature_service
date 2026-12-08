@@ -126,7 +126,7 @@ else
 fi
 
 docker-compose --env-file "${ENV_FILE}" build dev_app
-docker-compose --env-file "${ENV_FILE}" run --service-ports --rm dev_app alembic upgrade head
+docker-compose --env-file "${ENV_FILE}" run --rm dev_app alembic upgrade head
 
 # Put the original alembic.ini back before rebuilding/restarting services
 trap - EXIT
