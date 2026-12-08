@@ -44,7 +44,8 @@ def tags(db):  # noqa
     def add(key, reference, source, entity, species, topic=STRAIN):
         tag = TopicEntityTagModel(reference_id=reference.reference_id, topic=topic, entity_type=topic,
                                   entity=entity, entity_id_validation="alliance", species=species,
-                                  tag_source_id=sources[source], negated=False)
+                                  tag_source_id=sources[source], negated=False,
+                                  data_novelty="ATP:0000334")
         db.add(tag)
         db.flush()
         ids[key] = tag.topic_entity_tag_id
