@@ -145,6 +145,9 @@ class ValidateTopicRequest(BaseModel):
     # SCRUM-6815: the verdict's data context, picked in the validation popup.
     # Omitted, it is the MOD's topic-only default (ATP:0000406 for WB).
     data_context: Optional[str] = None
+    # SCRUM-7102: an external tool's own source (e.g. the AI Curation assistant's).
+    # Omitted, the verdict goes under the MOD's ABC curator source.
+    tag_source_id: Optional[int] = None
     # SCRUM-6853: the AuditedObject fields, for a service account only. A curator's
     # own login already identifies the curator, and the dates are when it happens.
     created_by: Optional[str] = None
@@ -164,7 +167,8 @@ def validate_topic(request: ValidateTopicRequest,
     recomputed grid cell ({topic, validation, filter_flags}) plus the tag id, so
     the grid updates that cell without re-fetching/re-aggregating the whole batch.
     The curator source is resolved (get-or-create) server-side from
-    mod_abbreviation.
+    mod_abbreviation, unless the caller names its own with tag_source_id
+    (SCRUM-7102): a source of that MOD with a validation type (404/422 otherwise).
 
     A service account records the verdict for a curator with the AuditedObject
     fields (SCRUM-6853). Every service-account token is otherwise recorded as
@@ -208,6 +212,7 @@ def validate_topic(request: ValidateTopicRequest,
             date_created=_naive_utc(request.date_created),
             date_updated=_naive_utc(request.date_updated),
             data_context=request.data_context,
+            tag_source_id=request.tag_source_id,
         )
 
 

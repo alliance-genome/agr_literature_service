@@ -50,7 +50,7 @@ from agr_literature_service.api.schemas.topic_entity_tag_schemas import (TopicEn
 from agr_literature_service.lit_processing.utils.email_utils import send_email
 from agr_literature_service.api.crud.ateam_db_helpers import atp_return_invalid_ids
 from agr_literature_service.api.crud.user_utils import map_to_user_id, map_to_existing_user_id
-from agr_literature_service.api.crud.tag_source_crud import get_or_create_abc_source, \
+from agr_literature_service.api.crud.tag_source_crud import get_or_create_abc_source, get_validation_source, \
     CURATOR_VALIDATION_TYPE, CURATOR_VALIDATION_SOURCE_EVIDENCE_ASSERTION, CURATOR_VALIDATION_SOURCE_METHOD
 
 logger = logging.getLogger(__name__)
@@ -3089,8 +3089,15 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
                    species: Optional[str] = None, created_by: Optional[str] = None,
                    date_created: Optional[datetime] = None,
                    date_updated: Optional[datetime] = None,
-                   data_context: Optional[str] = None) -> Dict[str, Any]:
+                   data_context: Optional[str] = None,
+                   tag_source_id: Optional[int] = None) -> Dict[str, Any]:
     """Write path for the grid's Validation column (SCRUM-6242 increment 5).
+
+    ``tag_source_id`` records the verdict under a caller's own source instead of the
+    MOD's ABC source (SCRUM-7102), so an external tool such as the AI Curation assistant
+    keeps its provenance. The verdict is looked up under that source, so each source
+    holds its own verdict per curator. The source must belong to the MOD and have a
+    validation type (see get_validation_source).
 
     ``data_context`` is the verdict's data context (SCRUM-6815), which the curator
     may pick in the grid's validation popup. Omitted, an existing verdict keeps its
@@ -3135,7 +3142,10 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
     if data_context and atp_return_invalid_ids([data_context]):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"{data_context} is not valid.")
-    source = get_or_create_abc_source(db, mod_abbreviation)
+    if tag_source_id is not None:
+        source = get_validation_source(db, tag_source_id, mod_abbreviation)
+    else:
+        source = get_or_create_abc_source(db, mod_abbreviation)
     reference_id = get_reference_id_from_curie_or_id(db, reference_curie)
     # The values the verdict is stored with, derived exactly as create_tag derives
     # them. For SGD that can rewrite the topic: a topic that is also a display tag is

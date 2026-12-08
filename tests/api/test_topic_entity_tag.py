@@ -1113,6 +1113,81 @@ class TestTopicEntityTag:
             assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
             assert "ATP:9999999" in response.json()["detail"]
 
+    @pytest.mark.usefixtures("curator_persons")
+    def test_validate_topic_under_a_named_source(self, test_topic_entity_tag, test_mod, auth_headers):  # noqa
+        """SCRUM-7102: an external tool records the verdict under its own source. The
+        verdict is looked up under that source, so a resend or a flip updates it in
+        place, and the same curator's verdict without a source is a separate one under
+        the ABC source."""
+        load_name_to_atp_and_relationships_mock()
+        mod = test_mod.new_mod_abbreviation
+        with TestClient(app) as client, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_ancestors", return_value=[]), \
+                patch("agr_literature_service.api.crud.topic_entity_tag_utils.get_descendants", return_value=[]), \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.get_curie_to_name_from_all_tets",
+                      return_value={}), \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.build_curie_to_name_map",
+                      return_value={'ATP:0000122': 'ATP:0000122'}):
+            tool_source_id = client.post(url="/tag_source", headers=auth_headers, json={
+                "source_evidence_assertion": "ATP:0000036",
+                "source_method": "AI_curation_tool_manual",
+                "validation_type": "professional_biocurator",
+                "description": "biocurator using the AI curation assistant",
+                "data_provider": mod,
+                "secondary_data_provider_abbreviation": mod}).json()["tag_source_id"]
+            verdict = {"created_by": VALIDATING_CURATOR, "reference_curie": test_topic_entity_tag.related_ref_curie,
+                       "topic": "ATP:0000122", "mod_abbreviation": mod, "negated": False}
+
+            first = client.post(url="/topic_entity_tag/validate", headers=auth_headers,
+                                json={**verdict, "tag_source_id": tool_source_id})
+            assert first.status_code == status.HTTP_200_OK
+            assert first.json()["outcome"] == "created"
+            assert first.json()["tag"]["tag_source"]["source_method"] == "AI_curation_tool_manual"
+
+            flipped = client.post(url="/topic_entity_tag/validate", headers=auth_headers,
+                                  json={**verdict, "negated": True, "tag_source_id": tool_source_id})
+            assert flipped.json()["outcome"] == "updated"
+            assert flipped.json()["topic_entity_tag_id"] == first.json()["topic_entity_tag_id"]
+            assert flipped.json()["tag"]["tag_source"]["source_method"] == "AI_curation_tool_manual"
+
+            # without a source: the same curator's verdict under the ABC source, a separate row
+            grid = client.post(url="/topic_entity_tag/validate", headers=auth_headers, json=verdict)
+            assert grid.json()["outcome"] == "created"
+            assert grid.json()["topic_entity_tag_id"] != first.json()["topic_entity_tag_id"]
+            assert grid.json()["tag"]["tag_source"]["source_method"] == "abc_literature_system"
+
+    @pytest.mark.usefixtures("curator_persons")
+    def test_validate_topic_refuses_an_unusable_source(self, test_topic_entity_tag, test_mod, auth_headers):  # noqa
+        """SCRUM-7102: the named source must exist, belong to the verdict's MOD and have a
+        validation type."""
+        mod = test_mod.new_mod_abbreviation
+        with TestClient(app) as client:
+            def source(method, mod_abbreviation, validation_type):
+                return client.post(url="/tag_source", headers=auth_headers, json={
+                    "source_evidence_assertion": "ATP:0000036", "source_method": method,
+                    "validation_type": validation_type, "description": method,
+                    "data_provider": mod_abbreviation,
+                    "secondary_data_provider_abbreviation": mod_abbreviation}).json()["tag_source_id"]
+
+            client.post(url="/mod/", headers=auth_headers,
+                        json={"abbreviation": "7102_other", "short_name": "other", "full_name": "other MOD"})
+            automated_source_id = source("some_classifier", mod, None)
+            other_mod_source_id = source("AI_curation_tool_manual", "7102_other", "professional_biocurator")
+            verdict = {"created_by": VALIDATING_CURATOR, "reference_curie": test_topic_entity_tag.related_ref_curie,
+                       "topic": "ATP:0000122", "mod_abbreviation": mod}
+
+            missing = client.post(url="/topic_entity_tag/validate", headers=auth_headers,
+                                  json={**verdict, "tag_source_id": 99999999})
+            assert missing.status_code == status.HTTP_404_NOT_FOUND
+            automated = client.post(url="/topic_entity_tag/validate", headers=auth_headers,
+                                    json={**verdict, "tag_source_id": automated_source_id})
+            assert automated.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+            assert "no validation type" in automated.json()["detail"]
+            other_mod = client.post(url="/topic_entity_tag/validate", headers=auth_headers,
+                                    json={**verdict, "tag_source_id": other_mod_source_id})
+            assert other_mod.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+            assert "7102_other" in other_mod.json()["detail"]
+
     def test_validate_topic_for_a_named_owner_with_dates(self, test_topic_entity_tag, test_mod, db):  # noqa
         # SCRUM-6853: a service account records a verdict for a curator (created_by)
         # with the curator's own times. The earlier verdict is found by that owner,
