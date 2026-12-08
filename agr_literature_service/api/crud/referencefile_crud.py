@@ -356,6 +356,7 @@ def get_referencefiles_by_md5(db: Session, md5sum: str) -> List[dict]:
             "pdf_type": ref_file.pdf_type,
             "md5sum": ref_file.md5sum,
             "is_annotation": bool(ref_file.is_annotation),
+            "file_size": ref_file.file_size,
             "open_access": open_access,
             "copyright_license_name": copyright_license_name,
             "date_created": ref_file.date_created,
@@ -934,9 +935,12 @@ def file_upload_single(db: Session, metadata: dict, file: UploadFile):  # pragma
     mod_abbreviation = metadata["mod_abbreviation"] if "mod_abbreviation" in metadata else None
     file.file.seek(0)
     md5sum_hash = hashlib.md5()
+    file_size = 0
     for byte_block in iter(lambda: file.file.read(4096), b""):
         md5sum_hash.update(byte_block)
+        file_size += len(byte_block)
     md5sum = md5sum_hash.hexdigest()
+    metadata["file_size"] = file_size
     folder = get_s3_folder_from_md5sum(md5sum)
     referencefile_instance: ReferencefileModel = db.query(ReferencefileModel).filter(
         and_(
@@ -948,6 +952,10 @@ def file_upload_single(db: Session, metadata: dict, file: UploadFile):  # pragma
         # the file already exists, and it's already associated with the provided reference, but the metadata in the
         # request may be incompatible with the one in the db. The metadata in the db will not be modified and a new
         # connection between the file and the mod will be created. See below for special cases for WB
+        if referencefile_instance.file_size is None:
+            # a row from before sizes were recorded (SCRUM-6867)
+            referencefile_instance.file_size = file_size  # type: ignore
+            db.commit()
         if mod_abbreviation == "WB":
             # if a final file is uploaded by WB and the same file is in the system as temp, then set it to final
             if metadata["file_publication_status"] == "final" and referencefile_instance.file_publication_status == "temp":

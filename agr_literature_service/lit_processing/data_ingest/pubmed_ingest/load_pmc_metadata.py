@@ -227,7 +227,8 @@ def load_ref_file_metadata_into_db():  # pragma: no cover
                     continue
 
             # Optional 5th column: raw file size in bytes (added by the PMC
-            # download step) used for size-based thumbnail classification.
+            # download step) used for size-based thumbnail classification
+            # and stored as referencefile.file_size (SCRUM-6867).
             file_size = int(pieces[4]) if len(pieces) > 4 and pieces[4].strip().isdigit() else None
 
             file_class = None
@@ -250,7 +251,7 @@ def load_ref_file_metadata_into_db():  # pragma: no cover
                                                         file_publication_status,
                                                         file_name_with_suffix,
                                                         reference_id, md5sum,
-                                                        logger)
+                                                        logger, file_size=file_size)
                 # Track if this is a new main PDF
                 if referencefile_id and file_class == 'main' and file_extension == 'pdf':
                     references_with_new_main_pdf.add(reference_id)
