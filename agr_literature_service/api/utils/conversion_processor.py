@@ -167,7 +167,7 @@ def _convert_pending_office(
 
 def _convert_pending_pdf(
     db: Any, job_id: str, reference_id: int, reference_curie: str,
-    pdf_file: Any, output_file_class: str,
+    pdf_file: Any, output_file_class: str, replace_existing: bool = False,
 ) -> Tuple[bool, Optional[str]]:
     """Run PDFX→MD conversion for a single pending main or supplement PDF.
 
@@ -177,28 +177,44 @@ def _convert_pending_pdf(
     SCRUM-6998: the PDFX process_id is recorded on the job as soon as the PDF
     is submitted, and a resumed run passes it back, so the PDF is not
     submitted to PDFX a second time.
+
+    ``replace_existing`` (SCRUM-7108, main PDFs only): the PDF already has a
+    conversion, which the new one replaces. Its rows are set aside first, so the
+    new rows take the usual names, and settled once the conversion has finished:
+    kept where the new conversion reused them, deleted otherwise, or all put
+    back if it failed.
     """
+    from agr_literature_service.api.crud.file_conversion_crud import (
+        resolve_stashed_conversion,
+        stash_main_pdf_conversion,
+    )
+    from agr_literature_service.api.crud.referencefile_crud import collect_uploaded_md5s
     from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
         _process_single_pdf_file,
     )
     display_name, file_class = pdf_file.display_name, pdf_file.file_class
+    if replace_existing:
+        stash_main_pdf_conversion(db, reference_id, display_name)
 
     def record_submission(process_id: str) -> None:
         # stored before polling, so a run that resumes this job re-attaches to it
         conversion_manager.set_pdfx_process_id(job_id, display_name, file_class, process_id)
 
-    try:
-        success, methods_uploaded, error = _process_single_pdf_file(
-            db=db,
-            pdf_file=pdf_file,
-            reference_curie=reference_curie,
-            methods_to_extract=_all_extraction_methods(),
-            enforce_supplement_limits=False,
-            pdfx_process_id=conversion_manager.get_pdfx_process_id(job_id, display_name, file_class),
-            on_submitted=record_submission,
-        )
-    except Exception as exc:
-        success, methods_uploaded, error = False, [], str(exc)
+    with collect_uploaded_md5s() as uploaded_md5s:
+        try:
+            success, methods_uploaded, error = _process_single_pdf_file(
+                db=db,
+                pdf_file=pdf_file,
+                reference_curie=reference_curie,
+                methods_to_extract=_all_extraction_methods(),
+                enforce_supplement_limits=False,
+                pdfx_process_id=conversion_manager.get_pdfx_process_id(job_id, display_name, file_class),
+                on_submitted=record_submission,
+            )
+        except Exception as exc:
+            success, methods_uploaded, error = False, [], str(exc)
+    if replace_existing:
+        resolve_stashed_conversion(db, reference_id, display_name, success, uploaded_md5s)
     _record_single_pdf(
         db, job_id, reference_id, pdf_file,
         success, methods_uploaded, error,
@@ -209,10 +225,11 @@ def _convert_pending_pdf(
 
 def _convert_pending_main(
     db: Any, job_id: str, reference_id: int, reference_curie: str,
-    assessment: Dict[str, Any],
+    assessment: Dict[str, Any], replace_existing: bool = False,
 ) -> Tuple[bool, List[str]]:
     """Convert each entry in assessment['pending_main']. Returns
-    (any_failure, failure_messages)."""
+    (any_failure, failure_messages). ``replace_existing``: see
+    _convert_pending_pdf (SCRUM-7108)."""
     from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
         source_mod_abbreviation,
     )
@@ -230,7 +247,7 @@ def _convert_pending_main(
         else:
             success, error = _convert_pending_pdf(
                 db, job_id, reference_id, reference_curie,
-                ref_file, "converted_merged_main",
+                ref_file, "converted_merged_main", replace_existing=replace_existing,
             )
             tag = f"PDF main '{ref_file.display_name}'"
         if not success:
@@ -290,7 +307,7 @@ def _convert_pending_office_supplements(
 
 
 def run_conversion_job(job_id: str, reference_id: int, reference_curie: str,
-                       overwrite_tei_md: bool = False) -> None:
+                       overwrite_tei_md: bool = False, overwrite_pdf_md: bool = False) -> None:
     """
     Execute a pending conversion job.
 
@@ -307,6 +324,9 @@ def run_conversion_job(job_id: str, reference_id: int, reference_curie: str,
     will re-run the conversion. On success, the legacy TEI-derived rows are
     deleted so the new higher-quality output replaces them.
 
+    ``overwrite_pdf_md`` — when True, every main PDF is converted again, and
+    the new conversion replaces the earlier one (SCRUM-7108).
+
     Never raises: any exception is captured on the job.
     """
     from agr_literature_service.api.crud.file_conversion_crud import (
@@ -322,10 +342,12 @@ def run_conversion_job(job_id: str, reference_id: int, reference_curie: str,
     db = SessionLocal()
     try:
         reference = get_reference(db, str(reference_id), load_referencefiles=True)
-        assessment = _assess_reference(db, reference, overwrite_tei_md=overwrite_tei_md)
+        assessment = _assess_reference(db, reference, overwrite_tei_md=overwrite_tei_md,
+                                       overwrite_pdf_md=overwrite_pdf_md)
 
         main_failure, main_errors = _convert_pending_main(
             db, job_id, reference_id, reference_curie, assessment,
+            replace_existing=overwrite_pdf_md,
         )
         supp_failure, supp_errors = _convert_pending_supplements(
             db, job_id, reference_id, reference_curie, assessment,
@@ -340,6 +362,12 @@ def run_conversion_job(job_id: str, reference_id: int, reference_curie: str,
         failure_messages = main_errors + supp_errors + office_errors
 
         overall_success = not any_failure
+        main_pdf_converted = any(entry["kind"] == "pdf" for entry in assessment.get("pending_main") or [])
+        if overwrite_pdf_md and main_pdf_converted and not main_failure:
+            # SCRUM-7108: the new PDF conversion replaces TEI-derived main Markdown too
+            db.expire_all()
+            reference = get_reference(db, str(reference_id), load_referencefiles=True)
+            delete_tei_derived_md_rows(db, reference, ["converted_merged_main"])
         if overwrite_tei_md and overall_success:
             # Re-query the reference so the freshly-uploaded converted rows
             # are visible, then drop any legacy TEI-derived MD rows.

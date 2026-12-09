@@ -253,6 +253,7 @@ def get_converted(curie_or_reference_id: str,
                   overwrite_tei_md: bool = False,
                   retry: bool = False,
                   dry_run: bool = False,
+                  overwrite_pdf_md: bool = False,
                   user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
                   db: Session = db_session):
     """
@@ -322,6 +323,14 @@ def get_converted(curie_or_reference_id: str,
       rows (display_name ending in ``_tei``) when checking cache, forcing a
       fresh higher-quality nXML/PDFX conversion. On success, the legacy
       TEI-derived rows are deleted so the new output replaces them.
+    - Pass ``overwrite_pdf_md=true`` to convert the main PDF again even when it
+      already has Markdown (PDFX or TEI), e.g. after a PDFX upgrade (SCRUM-7108).
+      The new conversion replaces the earlier one (Markdown, page map and
+      figures) only once it has succeeded; if it fails, the earlier conversion
+      is left as it was. A reference with an nXML source is unaffected, and
+      supplements are handled as without it. It implies ``retry``. Once the
+      forced job has succeeded, the same request reports ``converted`` rather
+      than starting again, so it can be re-called to poll.
 
     Supplements (PDF, Word and Excel) are converted for papers of every group,
     and supplement PDFs of any size or page count are sent to PDFX
@@ -359,6 +368,7 @@ def get_converted(curie_or_reference_id: str,
         overwrite_tei_md=overwrite_tei_md,
         retry=retry,
         dry_run=dry_run,
+        overwrite_pdf_md=overwrite_pdf_md,
     )
     response.status_code = status_code
     return payload

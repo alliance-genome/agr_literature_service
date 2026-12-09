@@ -86,7 +86,13 @@ class TestCreateOrGetJob:
         assert job.status == "queued"
         assert job.owner is None
         assert job.overwrite_tei_md is True
+        assert job.overwrite_pdf_md is False
         assert mgr.get_job(job.job_id) == job
+
+    def test_overwrite_pdf_md_is_stored_on_the_job(self, mgr):
+        """SCRUM-7108: the flag survives the job's JSON state for the worker."""
+        job, _ = mgr.start_job(3, "AGRKB:1", "user", overwrite_pdf_md=True)
+        assert mgr.get_job(job.job_id).overwrite_pdf_md is True
 
     def test_returns_existing_running_job(self, mgr):
         first = mgr.create_or_get_job(3, "AGRKB:1", "user")

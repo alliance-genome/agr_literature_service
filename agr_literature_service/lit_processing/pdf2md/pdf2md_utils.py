@@ -179,9 +179,14 @@ _PDF_MERGED_SUFFIX = "_merged"
 _TEI_SUFFIX = "_tei"
 
 
-def _converted_main_suffixes(is_nxml: bool, ignore_tei_derived: bool) -> List[str]:
+def _converted_main_suffixes(is_nxml: bool, ignore_tei_derived: bool,
+                             ignore_pdf_derived: bool = False) -> List[str]:
     if is_nxml:
         return [_NXML_SUFFIX]
+    # SCRUM-7108: ignore_pdf_derived reconverts a main PDF whatever Markdown it
+    # already has (PDFX or TEI); nXML conversions are never ignored
+    if ignore_pdf_derived:
+        return []
     suffixes = [_PDF_MERGED_SUFFIX]
     if not ignore_tei_derived:
         suffixes.append(_TEI_SUFFIX)
@@ -202,17 +207,22 @@ def is_main_source_converted(
     *,
     is_nxml: bool,
     ignore_tei_derived: bool = False,
+    ignore_pdf_derived: bool = False,
 ) -> bool:
     """
     Has the given main-side source file already produced a converted_merged_main
     Markdown row? Matches by display_name suffix:
     ``{source_display_name}_nxml`` for nXML sources, ``{source_display_name}_merged``
     for main PDFs (plus legacy ``_tei`` rows unless ``ignore_tei_derived=True``).
+    With ``ignore_pdf_derived=True`` a main PDF never counts as converted
+    (SCRUM-7108); nXML sources are unaffected.
     """
     expected_names = [
         f"{source_display_name}{suffix}"
-        for suffix in _converted_main_suffixes(is_nxml, ignore_tei_derived)
+        for suffix in _converted_main_suffixes(is_nxml, ignore_tei_derived, ignore_pdf_derived)
     ]
+    if not expected_names:
+        return False
     return (
         db.query(ReferencefileModel)
         .filter(
@@ -359,6 +369,7 @@ def pending_main_sources(
     prefer_nxml: bool = True,
     ignore_tei_derived: bool = False,
     mod_abbreviation: Optional[str] = None,
+    ignore_pdf_derived: bool = False,
 ) -> List[PendingMainSource]:
     """
     Return the main-side source files for a reference whose converted
@@ -382,6 +393,10 @@ def pending_main_sources(
     MOD-specific PDFs are excluded so each MOD's text_convert_job only
     processes its own files. ``mod_abbreviation=None`` disables the
     filter (any file is eligible).
+
+    ``ignore_pdf_derived`` returns every main PDF, converted or not, so the
+    caller reconverts it (SCRUM-7108). A reference with an nXML source is
+    unaffected: its main stays the nXML conversion.
     """
     pending: List[PendingMainSource] = []
 
@@ -402,6 +417,7 @@ def pending_main_sources(
         if not is_main_source_converted(
             db, reference_id, pdf.display_name,
             is_nxml=False, ignore_tei_derived=ignore_tei_derived,
+            ignore_pdf_derived=ignore_pdf_derived,
         ):
             pending.append({"kind": "pdf", "ref_file": pdf})
     return pending

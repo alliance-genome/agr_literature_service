@@ -21,7 +21,7 @@ import logging
 import sys
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
@@ -38,6 +38,9 @@ from agr_literature_service.api.utils.conversion_job_manager import (
     failure_is_held,
 )
 from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
+    EXTRACTION_METHODS,
+    FIGURE_FILE_CLASSES,
+    FIGURE_METADATA_FILE_CLASSES,
     OFFICE_SUPPLEMENT_FORMATS,
     PendingMainSource,
     get_nxml_referencefile,
@@ -117,7 +120,8 @@ def _check_permission(reference: ReferenceModel, mod_access: Any) -> None:
 
 
 def _assess_reference(db: Session, reference: ReferenceModel,
-                      overwrite_tei_md: bool = False) -> Dict[str, Any]:
+                      overwrite_tei_md: bool = False,
+                      overwrite_pdf_md: bool = False) -> Dict[str, Any]:
     """
     Inspect a reference's files and sources. Return a dict with:
         - main_cached: bool — at least one converted_merged_main row exists
@@ -153,6 +157,10 @@ def _assess_reference(db: Session, reference: ReferenceModel,
     When ``overwrite_tei_md`` is True, ``_tei``-suffixed rows are NOT
     counted, so the endpoint re-converts from nXML or PDF and the
     higher-quality output supersedes the TEI-derived fallback.
+
+    When ``overwrite_pdf_md`` is True, every main PDF is pending, whatever
+    Markdown it already has, so it is converted again (SCRUM-7108). A reference
+    with an nXML source is unaffected, and supplements are unchanged.
     """
     main_cached = False
     supp_cached = False
@@ -188,6 +196,7 @@ def _assess_reference(db: Session, reference: ReferenceModel,
     pending_main: List[PendingMainSource] = pending_main_sources(
         db, reference.reference_id,
         prefer_nxml=True, ignore_tei_derived=overwrite_tei_md,
+        ignore_pdf_derived=overwrite_pdf_md,
     )
 
     # The on-demand request converts the supplements of a reference from any
@@ -917,6 +926,139 @@ def delete_tei_derived_md_rows(db: Session, reference: ReferenceModel,
     return removed
 
 
+# SCRUM-7108: appended to the display_name of a main PDF's earlier conversion
+# rows while the PDF is converted again, so the new rows take the usual names.
+SUPERSEDED_SUFFIX = "__superseded"
+
+
+def _main_pdf_conversion_rows(db: Session, reference_id: int,
+                              source_display_name: str,
+                              superseded: bool) -> List[ReferencefileModel]:
+    """The rows a PDFX conversion of one main PDF wrote: its Markdown per method
+    (``{source}_{method}``), the merged Markdown's page map (``{source}_merged``)
+    and its figures and their metadata (``{source}_image_NNN``). With
+    ``superseded`` True, the same rows set aside by stash_main_pdf_conversion."""
+    end = SUPERSEDED_SUFFIX if superseded else ""
+    named = {
+        (file_class, f"{source_display_name}_{method}{end}")
+        for method, file_class in EXTRACTION_METHODS.items()
+    }
+    named.add((PAGE_PROVENANCE_FILE_CLASS_FOR_MERGED[EXTRACTION_METHODS["merged"]],
+               f"{source_display_name}_merged{end}"))
+    figure_classes = (FIGURE_FILE_CLASSES["main"], FIGURE_METADATA_FILE_CLASSES["main"])
+    figure_prefix = f"{source_display_name}_image_"
+    rows = []
+    for row in db.query(ReferencefileModel).filter(
+            ReferencefileModel.reference_id == reference_id).all():
+        name = row.display_name or ""
+        if (row.file_class, name) in named:
+            rows.append(row)
+        elif (row.file_class in figure_classes and name.startswith(figure_prefix)
+              and name.endswith(SUPERSEDED_SUFFIX) == superseded):
+            rows.append(row)
+    return rows
+
+
+def stash_main_pdf_conversion(db: Session, reference_id: int,
+                              source_display_name: str) -> int:
+    """Set aside a main PDF's earlier conversion before it is converted again
+    (SCRUM-7108): rename its rows to ``{name}__superseded``, so the new upload
+    takes the usual names instead of ``{name}_1``. resolve_stashed_conversion
+    then keeps the new rows (success) or puts these back (failure).
+
+    Rows already set aside by an earlier attempt that did not finish (a worker
+    stopped mid-conversion) are the paper's original conversion: they stay as
+    they are, and any rows under the usual names are that attempt's partial
+    output, which the new conversion replaces. Returns the number of rows
+    renamed now."""
+    if _main_pdf_conversion_rows(db, reference_id, source_display_name, superseded=True):
+        return 0
+    rows = _main_pdf_conversion_rows(db, reference_id, source_display_name, superseded=False)
+    for row in rows:
+        row.display_name = f"{row.display_name}{SUPERSEDED_SUFFIX}"
+    db.commit()
+    return len(rows)
+
+
+def resolve_stashed_conversion(db: Session, reference_id: int, source_display_name: str,
+                               success: bool, uploaded_md5s: Set[str]) -> None:
+    """After converting a main PDF again (SCRUM-7108), settle the rows
+    stash_main_pdf_conversion set aside. ``uploaded_md5s`` are the md5sums of
+    every file the new conversion uploaded (collect_uploaded_md5s).
+
+    success: a set-aside row the new conversion still uses gets its usual name
+    back; every other one is deleted, with its S3 object unless another row
+    shares it. A row is still used when
+    - the new conversion uploaded the same file (a reference holds each file
+      once, so the upload reused the row);
+    - it is the page map of a merged Markdown that was reused: an unchanged
+      Markdown keeps its page map, which is not uploaded again;
+    - it is a figure (or its metadata) and the new conversion stored no
+      figures at all: figure extraction failing does not fail the conversion,
+      and must not remove the paper's figures.
+
+    failure: the rows under the usual names are this conversion's partial
+    output, and are deleted; every set-aside row gets its usual name back, so
+    the paper is as it was."""
+    stashed = _main_pdf_conversion_rows(db, reference_id, source_display_name, superseded=True)
+    if not stashed:
+        return
+    if not success:
+        for row in _main_pdf_conversion_rows(db, reference_id, source_display_name,
+                                             superseded=False):
+            remove_from_s3_and_db(db, row)
+    merged_class = EXTRACTION_METHODS["merged"]
+    page_map_class = PAGE_PROVENANCE_FILE_CLASS_FOR_MERGED[merged_class]
+    figure_classes = (FIGURE_FILE_CLASSES["main"], FIGURE_METADATA_FILE_CLASSES["main"])
+    merged_reused = any(row.file_class == merged_class and row.md5sum in uploaded_md5s for row in stashed)
+    new_figures = any(row.file_class in figure_classes for row in _main_pdf_conversion_rows(
+        db, reference_id, source_display_name, superseded=False))
+    figures_reused = any(row.file_class in figure_classes and row.md5sum in uploaded_md5s
+                         for row in stashed)
+    keep_old_figures = not new_figures and not figures_reused
+    for row in stashed:
+        still_used = (row.md5sum in uploaded_md5s
+                      or (row.file_class == page_map_class and merged_reused)
+                      or (row.file_class in figure_classes and keep_old_figures))
+        if success and not still_used:
+            remove_from_s3_and_db(db, row)
+        else:
+            row.display_name = _free_display_name(
+                db, reference_id, (row.display_name or "")[:-len(SUPERSEDED_SUFFIX)],
+                row.file_extension)
+    db.commit()
+
+
+def _free_display_name(db: Session, reference_id: int, display_name: str,
+                       file_extension: Optional[str]) -> str:
+    """display_name, or display_name_N with the lowest N not in use, for a row of
+    this reference with this extension. A reused file can need it: when a new
+    conversion numbers its figures differently, an old figure's file can come
+    back under another figure's name, which a new file already has."""
+    taken = {row.display_name for row in db.query(ReferencefileModel).filter(
+        ReferencefileModel.reference_id == reference_id,
+        ReferencefileModel.file_extension == file_extension).all()}
+    candidate, number = display_name, 0
+    while candidate in taken:
+        number += 1
+        candidate = f"{display_name}_{number}"
+    return candidate
+
+
+def _forced_reconversion_done(job: Optional[ConversionJob]) -> bool:
+    """The reference's last job was a forced reconversion (overwrite_pdf_md) whose
+    main PDFs all converted: a request asking for one again reports it as
+    converted instead of reconverting them. A job that failed only on a
+    supplement counts too; supplement failures are often permanent (an empty
+    PDFX result), and repeating the main conversion would not fix them."""
+    if job is None or not job.overwrite_pdf_md or job.is_active:
+        return False
+    if job.status == "completed":
+        return True
+    main_entries = [entry for entry in job.per_file_progress if entry.source_file_class == "main"]
+    return bool(main_entries) and all(entry.status == "success" for entry in main_entries)
+
+
 def _alert_if_worker_down() -> None:
     """Write WORKER_DOWN_ALERT to stderr when the conversion worker's heartbeat is
     stale, at most once every WORKER_DOWN_ALERT_INTERVAL_SECONDS per process. Jobs
@@ -1035,7 +1177,8 @@ def handle_conversion_request(db: Session, curie_or_reference_id: str, wait: boo
                               user_id: str,
                               overwrite_tei_md: bool = False,
                               retry: bool = False,
-                              dry_run: bool = False
+                              dry_run: bool = False,
+                              overwrite_pdf_md: bool = False
                               ) -> Tuple[int, Dict[str, Any]]:
     """
     Orchestrator for
@@ -1051,6 +1194,15 @@ def handle_conversion_request(db: Session, curie_or_reference_id: str, wait: boo
     deciding whether the reference is already converted, so a fresh nXML /
     PDFX conversion runs. After a successful new conversion, the TEI-derived
     rows are deleted.
+
+    ``overwrite_pdf_md`` — convert every main PDF again, even one that already
+    has Markdown (from PDFX or TEI), and replace that conversion: its Markdown,
+    page map and figures (SCRUM-7108). The earlier rows are kept until the new
+    conversion succeeds, and stay as they were if it fails. A reference with an
+    nXML source is unaffected; supplements are converted as without it. It
+    implies ``retry``. Once a job started with it has succeeded, the same request
+    reports ``converted`` instead of starting another, so a caller can poll with
+    it; that holds while the job is kept (24 hours).
 
     ``retry`` — a PDF conversion that failed less than FAILED_JOB_HOLD ago is
     reported as failed (200) rather than started again, unless this is True
@@ -1069,9 +1221,12 @@ def handle_conversion_request(db: Session, curie_or_reference_id: str, wait: boo
                               load_referencefiles=True)
     _check_permission(reference, mod_access)
 
-    assessment = _assess_reference(db, reference, overwrite_tei_md=overwrite_tei_md)
-    now_iso = datetime.utcnow().isoformat()
     recent_job = conversion_manager.get_last_job_for_reference(reference.reference_id)
+    # SCRUM-7108: a forced reconversion that has already succeeded is not repeated
+    force_pdf = overwrite_pdf_md and not _forced_reconversion_done(recent_job)
+    assessment = _assess_reference(db, reference, overwrite_tei_md=overwrite_tei_md,
+                                   overwrite_pdf_md=force_pdf)
+    now_iso = datetime.utcnow().isoformat()
 
     # If a job is still running for this reference, always report "running" —
     # even if the DB already reflects completed work. This closes the race
@@ -1171,8 +1326,9 @@ def handle_conversion_request(db: Session, curie_or_reference_id: str, wait: boo
         reference_curie=reference.curie,
         user_id=user_id,
         expected_source_files=_expected_source_files_from_assessment(assessment),
-        retry=retry,
+        retry=retry or force_pdf,
         overwrite_tei_md=overwrite_tei_md,
+        overwrite_pdf_md=force_pdf,
     )
     if not created and job.status == "failed":
         # it failed recently: report that rather than converting it again
