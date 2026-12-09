@@ -1,10 +1,11 @@
 import logging
+import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, status
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import func, or_
+from sqlalchemy import func, literal, or_, select, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload, undefer
 
@@ -364,31 +365,81 @@ def _person_show_options():
     )
 
 
-def find_by_name(db: Session, name: str) -> List[PersonModel]:
+# Periods, commas, hyphens and whitespace all separate words in a name, so
+# "A. Gitler", "A Gitler" and "a gitler" are the same query.
+_NAME_SEPARATORS = r"[.,\-\s]+"
+# pg_trgm indexes only help with search strings of at least 3 characters.
+_TRIGRAM_MIN = 3
+
+
+def _name_words(text: str) -> List[str]:
+    return re.sub(_NAME_SEPARATORS, " ", text or "").lower().split()
+
+
+def _like_escape(word: str) -> str:
+    return word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def find_by_name(db: Session, name: str, limit: Optional[int] = None) -> List[PersonModel]:
     """
-    Case-insensitive partial match on Person.display_name OR on
-    PersonName.first_name / middle_name / last_name. Returns a deduplicated
-    list of PersonModel ordered by display_name.
+    Find persons whose display name, or one of whose person_name rows (primary
+    or aka), contains every word of the query at the start of a word, ignoring
+    case, periods, commas and hyphens. All query words must match the same name,
+    so "Aaron Gitler", "Aaron D Gitler", "A. Gitler" and "gitler a" all find
+    "Aaron D. Gitler".
+
+    Results are ranked: a name equal to the query first, then persons matched on
+    their display name or primary name, then persons matched only on an aka;
+    ties sort by display name. limit, when given, keeps the first that many.
     """
-    if not name:
+    words = _name_words(name)
+    if not words:
         return []
-    pattern = f"%{name.strip()}%"
-    return (
-        db.query(PersonModel)
-        .outerjoin(PersonNameModel, PersonNameModel.person_id == PersonModel.person_id)
-        .options(*_person_show_options())
-        .filter(
-            or_(
-                PersonModel.display_name.ilike(pattern),
-                PersonNameModel.first_name.ilike(pattern),
-                PersonNameModel.middle_name.ilike(pattern),
-                PersonNameModel.last_name.ilike(pattern),
-            )
-        )
-        .distinct()
-        .order_by(PersonModel.display_name.asc())
-        .all()
-    )
+
+    names = union_all(
+        select(PersonModel.person_id.label("person_id"),
+               PersonModel.display_name.label("name"),
+               literal(True).label("main"))
+        .where(_contains_word(PersonModel.display_name, words)),
+        select(PersonNameModel.person_id,
+               func.concat_ws(" ", PersonNameModel.first_name,
+                              PersonNameModel.middle_name, PersonNameModel.last_name),
+               func.coalesce(PersonNameModel.is_primary, False))
+        .where(or_(*(_contains_word(column, words) for column in (
+            PersonNameModel.first_name, PersonNameModel.middle_name, PersonNameModel.last_name)))),
+    ).subquery()
+    padded = literal(" ") + func.lower(func.regexp_replace(names.c.name, _NAME_SEPARATORS, " ", "g"))
+    matches = db.execute(
+        select(names.c.person_id, names.c.name, names.c.main, PersonModel.display_name)
+        .join(PersonModel, PersonModel.person_id == names.c.person_id)
+        .where(*(padded.like(f"% {_like_escape(word)}%", escape="\\") for word in words))
+    ).all()
+
+    best: Dict[int, Tuple[int, str]] = {}
+    for person_id, matched_name, main, display_name in matches:
+        score = 0 if _name_words(matched_name) == words else (1 if main else 2)
+        if person_id not in best or score < best[person_id][0]:
+            best[person_id] = (score, (display_name or "").lower())
+    ranked = sorted(best, key=lambda person_id: (*best[person_id], person_id))
+    if limit:
+        ranked = ranked[:limit]
+    if not ranked:
+        return []
+
+    persons = {p.person_id: p for p in
+               db.query(PersonModel).options(*_person_show_options())
+               .filter(PersonModel.person_id.in_(ranked)).all()}
+    return [persons[person_id] for person_id in ranked]
+
+
+def _contains_word(column, words: List[str]):
+    """A cheap prefilter the trigram index can serve: the column contains the
+    longest query word anywhere. Every matching name contains every query word
+    as-is in one field, so this never drops a real match."""
+    longest = max(words, key=len)
+    if len(longest) < _TRIGRAM_MIN:
+        return column.isnot(None)
+    return column.ilike(f"%{_like_escape(longest)}%", escape="\\")
 
 
 def candidates_for_authors(db: Session, author_ids: List[int], limit: int = 20) -> List[Dict[str, Any]]:
