@@ -171,6 +171,38 @@ class TestSwap:
         }
         assert sorted(s3_deletes) == ["old_fig1", "old_grobid", "old_map", "old_merged", "old_meta1"]
 
+    def test_an_unchanged_merged_markdown_keeps_its_page_map(
+            self, db, test_reference, s3_deletes):  # noqa: F811
+        """The same Markdown again (e.g. the same PDFX run twice): the upload reuses the merged row,
+        and its page map, found already there, is not uploaded again but must stay."""
+        curie = test_reference.new_ref_curie
+        _pdfx_v1_paper(db, curie)
+        reference_id = _reference_id(db, curie)
+        stash_main_pdf_conversion(db, reference_id, "paper")
+        resolve_stashed_conversion(db, reference_id, "paper", True,
+                                   {"old_merged", "old_fig1", "old_meta1", "old_fig2"})
+        assert ("paper_merged", "converted_page_provenance_main", "old_map") in _rows(db, curie)
+        assert ("paper_merged", "converted_merged_main", "old_merged") in _rows(db, curie)
+        assert s3_deletes == ["old_grobid"]
+
+    def test_failed_figure_extraction_keeps_the_figures(self, db, test_reference, s3_deletes):  # noqa: F811
+        """Image extraction failing does not fail the conversion; the paper's figures stay."""
+        curie = test_reference.new_ref_curie
+        _pdfx_v1_paper(db, curie)
+        reference_id = _reference_id(db, curie)
+        stash_main_pdf_conversion(db, reference_id, "paper")
+        _row(db, curie, "paper_merged", "converted_merged_main", "md", "new_merged")
+        _row(db, curie, "paper_merged", "converted_page_provenance_main", "json", "new_map")
+        resolve_stashed_conversion(db, reference_id, "paper", True, {"new_merged", "new_map"})
+        assert _rows(db, curie) == {
+            ("paper", "main", "pdf"),
+            ("paper_merged", "converted_merged_main", "new_merged"),
+            ("paper_merged", "converted_page_provenance_main", "new_map"),
+            ("paper_image_001", "converted_main_figure", "old_fig1"),
+            ("paper_image_001", "converted_main_figure_metadata", "old_meta1"),
+            ("paper_image_002", "converted_main_figure", "old_fig2"),
+        }
+
     def test_a_reused_file_never_takes_a_name_in_use(self, db, test_reference, s3_deletes):  # noqa: F811
         """Figures numbered differently: the old first figure's file is now the second figure,
         and a new file is the first."""
@@ -206,11 +238,13 @@ class TestSwap:
         assert stash_main_pdf_conversion(db, reference_id, "paper") == 0
         # the resumed attempt uploads the same Markdown (reusing the partial row) and the rest
         _row(db, curie, "paper_merged", "converted_page_provenance_main", "json", "new_map")
-        resolve_stashed_conversion(db, reference_id, "paper", True, {"new_merged", "new_map"})
+        _row(db, curie, "paper_image_001", "converted_main_figure", "png", "new_fig1")
+        resolve_stashed_conversion(db, reference_id, "paper", True, {"new_merged", "new_map", "new_fig1"})
         assert _rows(db, curie) == {
             ("paper", "main", "pdf"),
             ("paper_merged", "converted_merged_main", "new_merged"),
             ("paper_merged", "converted_page_provenance_main", "new_map"),
+            ("paper_image_001", "converted_main_figure", "new_fig1"),
         }
 
     def test_a_pdf_with_no_earlier_conversion_is_untouched(self, db, test_reference, s3_deletes):  # noqa: F811
@@ -286,3 +320,29 @@ class TestConvertPendingPdf:
         assert success is True
         assert _rows(db, curie) == {("paper", "main", "pdf"),
                                     ("paper_merged", "converted_merged_main", "new_merged")}
+
+
+class TestRunConversionJob:
+    @pytest.mark.parametrize("main_fails", [False, True])
+    def test_a_forced_run_replaces_tei_markdown_too(self, db, test_reference, s3_deletes,  # noqa: F811
+                                                    main_fails):
+        curie = test_reference.new_ref_curie
+        _row(db, curie, "paper", "main", "pdf", "pdf", pdf_type="pdf")
+        _row(db, curie, "paper_tei", "converted_merged_main", "md", "tei_md")
+        process = TestConvertPendingPdf._pdfx(
+            db, curie, [("paper_merged", "converted_merged_main", "md", "new_merged")], set(),
+            success=not main_fails)
+        with patch.object(cp, "SessionLocal", return_value=db), patch.object(db, "close"), \
+                patch.object(cp, "conversion_manager", MagicMock()), \
+                patch(f"{PDF2MD}._process_single_pdf_file", side_effect=process), \
+                patch(f"{PDF2MD}.sync_converted_file_mods_to_sources"), \
+                patch("agr_literature_service.api.crud.file_conversion_crud.transition_completed_text_convert_tags"), \
+                patch("agr_literature_service.lit_processing.embedding."
+                      "embedding_generation.maybe_generate_classifier_embeddings"):
+            cp.run_conversion_job("j1", _reference_id(db, curie), curie, overwrite_pdf_md=True)
+        if main_fails:
+            # the TEI Markdown stays (a failed conversion leaves its partial output, as without the flag)
+            assert ("paper_tei", "converted_merged_main", "tei_md") in _rows(db, curie)
+        else:
+            assert _rows(db, curie) == {("paper", "main", "pdf"),
+                                        ("paper_merged", "converted_merged_main", "new_merged")}

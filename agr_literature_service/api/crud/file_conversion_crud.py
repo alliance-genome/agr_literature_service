@@ -986,10 +986,16 @@ def resolve_stashed_conversion(db: Session, reference_id: int, source_display_na
     stash_main_pdf_conversion set aside. ``uploaded_md5s`` are the md5sums of
     every file the new conversion uploaded (collect_uploaded_md5s).
 
-    success: a set-aside row whose file the new conversion also uploaded was
-    reused by that upload (a reference holds each file once): it gets its usual
-    name back. Every other set-aside row is no longer part of the paper's
-    conversion and is deleted, with its S3 object unless another row shares it.
+    success: a set-aside row the new conversion still uses gets its usual name
+    back; every other one is deleted, with its S3 object unless another row
+    shares it. A row is still used when
+    - the new conversion uploaded the same file (a reference holds each file
+      once, so the upload reused the row);
+    - it is the page map of a merged Markdown that was reused: an unchanged
+      Markdown keeps its page map, which is not uploaded again;
+    - it is a figure (or its metadata) and the new conversion stored no
+      figures at all: figure extraction failing does not fail the conversion,
+      and must not remove the paper's figures.
 
     failure: the rows under the usual names are this conversion's partial
     output, and are deleted; every set-aside row gets its usual name back, so
@@ -1001,8 +1007,20 @@ def resolve_stashed_conversion(db: Session, reference_id: int, source_display_na
         for row in _main_pdf_conversion_rows(db, reference_id, source_display_name,
                                              superseded=False):
             remove_from_s3_and_db(db, row)
+    merged_class = EXTRACTION_METHODS["merged"]
+    page_map_class = PAGE_PROVENANCE_FILE_CLASS_FOR_MERGED[merged_class]
+    figure_classes = (FIGURE_FILE_CLASSES["main"], FIGURE_METADATA_FILE_CLASSES["main"])
+    merged_reused = any(row.file_class == merged_class and row.md5sum in uploaded_md5s for row in stashed)
+    new_figures = any(row.file_class in figure_classes for row in _main_pdf_conversion_rows(
+        db, reference_id, source_display_name, superseded=False))
+    figures_reused = any(row.file_class in figure_classes and row.md5sum in uploaded_md5s
+                         for row in stashed)
+    keep_old_figures = not new_figures and not figures_reused
     for row in stashed:
-        if success and row.md5sum not in uploaded_md5s:
+        still_used = (row.md5sum in uploaded_md5s
+                      or (row.file_class == page_map_class and merged_reused)
+                      or (row.file_class in figure_classes and keep_old_figures))
+        if success and not still_used:
             remove_from_s3_and_db(db, row)
         else:
             row.display_name = _free_display_name(

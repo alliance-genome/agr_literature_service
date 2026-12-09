@@ -362,6 +362,11 @@ def run_conversion_job(job_id: str, reference_id: int, reference_curie: str,
         failure_messages = main_errors + supp_errors + office_errors
 
         overall_success = not any_failure
+        if overwrite_pdf_md and not main_failure:
+            # SCRUM-7108: the new PDF conversion replaces TEI-derived main Markdown too
+            db.expire_all()
+            reference = get_reference(db, str(reference_id), load_referencefiles=True)
+            delete_tei_derived_md_rows(db, reference, ["converted_merged_main"])
         if overwrite_tei_md and overall_success:
             # Re-query the reference so the freshly-uploaded converted rows
             # are visible, then drop any legacy TEI-derived MD rows.
