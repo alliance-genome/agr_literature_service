@@ -176,10 +176,12 @@ _CONVERTED_DISPLAY_NAME_SUFFIXES = (
 )
 
 # Office supplements (SCRUM-6589) convert to "{display_name}_{extension}"
-# (Table_S1.xlsx -> Table_S1_xlsx), so the suffix also names the source's
+# (Table_S1.xlsx -> Table_S1_xlsx), as do text supplements (SCRUM-7074:
+# Table_S2.csv -> Table_S2_csv), so the suffix also names the source's
 # extension: a PDF, an xlsx and a docx sharing a display_name each link only
 # to their own Markdown. Kept in sync with pdf2md_utils.OFFICE_SUPPLEMENT_FORMATS.
-_OFFICE_CONVERTED_SUFFIXES = {"_xlsx": "xlsx", "_xlsm": "xlsm", "_docx": "docx", "_docm": "docm"}
+_OFFICE_CONVERTED_SUFFIXES = {"_xlsx": "xlsx", "_xlsm": "xlsm", "_docx": "docx", "_docm": "docm",
+                              "_csv": "csv", "_tsv": "tsv", "_txt": "txt"}
 
 
 def _office_suffix_for_source(source_ref_file: ReferencefileModel) -> Optional[str]:

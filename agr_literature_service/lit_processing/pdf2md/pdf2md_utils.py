@@ -23,7 +23,8 @@ from sqlalchemy import desc, func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from agr_abc_document_parsers import convert_office_to_markdown, convert_xml_to_markdown
+from agr_abc_document_parsers import convert_office_to_markdown, convert_text_to_markdown, \
+    convert_xml_to_markdown
 
 from agr_literature_service.api.crud.referencefile_crud import (
     PAGE_PROVENANCE_FILE_CLASSES, download_file, file_upload, find_first_available_display_name
@@ -134,13 +135,22 @@ ELIGIBLE_SUPPLEMENT_MODS: frozenset = frozenset({"WB", "ZFIN", "FB"})
 # Office supplements (SCRUM-6589): Word and Excel supplement files are converted
 # to Markdown in-process with agr_abc_document_parsers (no PDFX round-trip),
 # the same way nXML is. Maps the referencefile extension to the parser's
-# source format. Large tabular files are classed ``htp_supplement`` at ingest
-# (SCRUM-6612), so they never reach this path.
+# source format. Text supplements (SCRUM-7074) take the same path:
+# .csv/.tsv become one table, .txt paragraphs (or a table when tab-delimited),
+# via convert_text_to_markdown. Large tabular and text files are classed
+# ``htp_supplement`` at ingest (SCRUM-6612: over 0.5 MB for csv/tsv/txt), so
+# they never reach this path.
+TEXT_SUPPLEMENT_FORMATS: Dict[str, str] = {
+    "csv": "csv",
+    "tsv": "tsv",
+    "txt": "txt",
+}
 OFFICE_SUPPLEMENT_FORMATS: Dict[str, str] = {
     "xlsx": "xlsx",
     "xlsm": "xlsx",
     "docx": "docx",
     "docm": "docx",
+    **TEXT_SUPPLEMENT_FORMATS,
 }
 
 
@@ -2185,11 +2195,13 @@ def process_office_to_markdown(  # pragma: no cover
     s3_client=None
 ) -> Tuple[bool, Optional[str]]:
     """
-    Convert an Office supplement (xlsx / docx) to Markdown and store the result.
+    Convert an Office (xlsx / docx) or text (csv / tsv / txt) supplement to
+    Markdown and store the result.
 
     The file is downloaded from S3, converted in-process with
-    agr_abc_document_parsers.convert_office_to_markdown (the supplement's
-    display_name becomes the Markdown H1), and the result is uploaded with
+    agr_abc_document_parsers.convert_office_to_markdown, or
+    convert_text_to_markdown for text files (the supplement's display_name
+    becomes the Markdown H1), and the result is uploaded with
     file_class='converted_merged_supplement' and the
     ``{display_name}_{extension}`` display_name (see
     ``office_converted_display_name``), so the on-demand endpoint, show_all,
@@ -2213,9 +2225,8 @@ def process_office_to_markdown(  # pragma: no cover
         if not content:
             return False, "Empty file content returned from S3"
 
-        markdown = convert_office_to_markdown(
-            content, source_format=source_format, title=office_ref_file.display_name,
-        )
+        convert = convert_text_to_markdown if extension in TEXT_SUPPLEMENT_FORMATS else convert_office_to_markdown
+        markdown = convert(content, source_format=source_format, title=office_ref_file.display_name)
         md_bytes = markdown.encode("utf-8")
         if len(md_bytes) < 10:
             return False, "Office conversion produced empty or minimal content"
