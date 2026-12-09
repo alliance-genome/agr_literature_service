@@ -190,6 +190,36 @@ def new_pmid_needs_new_reference(new_pmid, agr, xrefs_to_add):
     return new_pmid not in xrefs_to_add.get(agr, {}).get('PMID', {})
 
 
+def drop_null_values(value):
+    """
+    A DQM file may send a missing value as an explicit null ("abstract": null) instead of
+    leaving the field out. Treat both the same: drop None values from dicts and None items
+    from lists, at any depth. Other empty values ("", 0, [], False) are kept. Xenbase's
+    file of 2026-12-08 had 4,132 null abstracts, and html.unescape(None) stopped the XB
+    load (SCRUM-7106).
+    """
+    if isinstance(value, dict):
+        return {key: drop_null_values(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [drop_null_values(item) for item in value if item is not None]
+    return value
+
+
+def unescape_dqm_text_fields(entry):
+    """Unescape HTML entities in a DQM reference entry's text fields, in place."""
+    for field in ('title', 'abstract', 'publisher', 'resourceAbbreviation'):
+        if isinstance(entry.get(field), str):
+            entry[field] = html.unescape(entry[field])
+    if 'authors' in entry:
+        authors = []
+        for author in entry['authors']:
+            for key in author:
+                if 'name' in key and isinstance(author[key], str):
+                    author[key] = html.unescape(author[key])
+            authors.append(author)
+        entry['authors'] = authors
+
+
 def load_pmids_not_found():
     """
 
@@ -340,7 +370,7 @@ def sort_dqm_references(input_path, input_mod, update_all_papers=False, base_dir
         with open(filename, 'r') as f:
             dqm_data = json.load(f)
             f.close()
-        entries = dqm_data['data']
+        entries = drop_null_values(dqm_data['data'])
         # get rid of counter
         counter = 0
         # max_counter = 1
@@ -433,22 +463,7 @@ def sort_dqm_references(input_path, input_mod, update_all_papers=False, base_dir
                             xref_to_pages[xref_id] = cross_reference["pages"]
 
             ### handle special characters
-            if 'title' in entry:
-                entry['title'] = html.unescape(entry['title'])
-            if 'abstract' in entry:
-                entry['abstract'] = html.unescape(entry['abstract'])
-            if 'publisher' in entry:
-                entry['publisher'] = html.unescape(entry['publisher'])
-            if 'authors' in entry:
-                authors = []
-                for author in entry['authors']:
-                    for key in author:
-                        if 'name' in key:
-                            author[key] = html.unescape(author[key])
-                    authors.append(author)
-                entry['authors'] = authors
-            if 'resourceAbbreviation' in entry:
-                entry['resourceAbbreviation'] = html.unescape(entry['resourceAbbreviation'])
+            unescape_dqm_text_fields(entry)
 
             if entry['primaryId'] not in xrefs:
                 xrefs.append(entry['primaryId'])
