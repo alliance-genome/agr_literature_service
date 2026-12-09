@@ -883,6 +883,23 @@ def poll_pdfx_status(
                        f"complete it (set PDFX_POLL_TIMEOUT to wait longer)")
 
 
+def log_method_download_failure(method: str, reference_curie: str, error: Exception) -> None:
+    """Log a failed download or upload of one PDFX method's Markdown.
+
+    SCRUM-7111: PDFX v2 (2026-12-08) is Docling only, so it has no output for
+    some of the extractors the ABC asks for (grobid, marker): those downloads
+    get a 404. That is expected and logged at INFO; an ERROR for each would
+    reach the log alerts twice per converted paper. Any other failure, and any
+    failure for the merged Markdown (which fails the conversion), stays ERROR.
+    """
+    response = getattr(error, "response", None)
+    if (method != "merged" and isinstance(error, requests.HTTPError)
+            and response is not None and response.status_code == 404):
+        logger.info(f"PDFX produced no {method} output for {reference_curie}")
+        return
+    logger.error(f"Failed to download/upload {method} for {reference_curie}: {error}")
+
+
 def download_pdfx_result(process_id: str, method: str) -> bytes:  # pragma: no cover
     """
     Download the markdown result for a specific extraction method.
@@ -1847,7 +1864,7 @@ def _process_single_pdf_file(  # pragma: no cover
 
         except Exception as e:
             recover_session(db, e)
-            logger.error(f"Failed to download/upload {method} for {reference_curie}: {e}")
+            log_method_download_failure(method, reference_curie, e)
 
     store_pdfx_page_provenance(db, process_id, reference_curie=reference_curie,
                                merged_file=merged_file, merged_markdown=merged_markdown,

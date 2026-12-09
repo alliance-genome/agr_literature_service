@@ -259,6 +259,45 @@ class TestProcessSingleReference:
     @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.is_main_source_converted",
            return_value=False)
     @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.process_supplemental_pdfs")
+    @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.get_nxml_referencefile")
+    @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.download_pdfx_result")
+    @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.poll_pdfx_status")
+    @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.submit_pdf_to_pdfx")
+    @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.download_file")
+    def test_pdfx_v2_missing_extractors_are_not_errors(
+        self,
+        mock_download, mock_submit, mock_poll, mock_download_result,
+        mock_get_nxml, mock_process_supps, mock_main_converted,
+    ):
+        """SCRUM-7111: PDFX v2 has no grobid or marker output; their 404s are expected,
+        so the conversion succeeds without ERROR lines (which reach the log alerts)."""
+        import requests
+
+        def download(process_id, method):
+            if method in ("grobid", "marker"):
+                response = requests.Response()
+                response.status_code = 404
+                raise requests.HTTPError(f"404 Client Error for {method}", response=response)
+            return b"# Markdown content"
+
+        mock_get_nxml.return_value = None
+        mock_download.return_value = b"pdf_content"
+        mock_submit.return_value = "process_123"
+        mock_download_result.side_effect = download
+        mock_process_supps.return_value = (0, 0, [])
+        with patch("agr_literature_service.lit_processing.pdf2md.pdf2md.upload_pdfx_markdown"), \
+                patch("agr_literature_service.lit_processing.pdf2md.pdf2md.store_pdfx_page_provenance"), \
+                patch("agr_literature_service.lit_processing.pdf2md.pdf2md_utils.logger") as utils_logger:
+            success, error = process_single_reference(MagicMock(), self._ref_file_info())
+        assert (success, error) == (True, None)
+        utils_logger.error.assert_not_called()
+        assert [call.args[0] for call in utils_logger.info.call_args_list] == [
+            "PDFX produced no grobid output for AGRKB:101000000000001",
+            "PDFX produced no marker output for AGRKB:101000000000001"]
+
+    @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.is_main_source_converted",
+           return_value=False)
+    @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.process_supplemental_pdfs")
     @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.process_nxml_to_markdown")
     @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.get_nxml_referencefile")
     @patch("agr_literature_service.lit_processing.pdf2md.pdf2md.download_pdfx_result")
