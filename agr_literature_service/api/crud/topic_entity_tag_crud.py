@@ -2333,8 +2333,11 @@ def show_all_reference_tags(db: Session, curie_or_reference_id, page: int = 1, p
                     else_=0 if desc_sort else 1
                 )
                 # order_expression = case([(column.is_(None), 1 if desc_sort else 0)], else_=0 if desc_sort else 1)
-                sorted_column_values = get_sorted_column_values(reference_id, db,
-                                                                sort_by, desc_sort)
+                # entity names come from the same lookup as the table shows (SCRUM-7001)
+                entity_names = get_curie_to_name_from_all_tets(db, str(reference_id)) \
+                    if sort_by == "entity" else None
+                sorted_column_values = get_sorted_column_values(reference_id, db, sort_by, desc_sort,
+                                                                curie_name_map=entity_names)
                 if sorted_column_values:
                     curie_ordering = case({curie: index for index, curie in enumerate(sorted_column_values)},
                                           value=getattr(TopicEntityTagModel, sort_by))
