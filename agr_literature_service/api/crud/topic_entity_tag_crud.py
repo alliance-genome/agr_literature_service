@@ -2333,9 +2333,13 @@ def show_all_reference_tags(db: Session, curie_or_reference_id, page: int = 1, p
                     else_=0 if desc_sort else 1
                 )
                 # order_expression = case([(column.is_(None), 1 if desc_sort else 0)], else_=0 if desc_sort else 1)
-                # entity names come from the same lookup as the table shows (SCRUM-7001)
-                entity_names = get_curie_to_name_from_all_tets(db, str(reference_id)) \
-                    if sort_by == "entity" else None
+                # entity names come from the same lookup as the table shows (SCRUM-7001);
+                # built once here and reused below to name the returned rows
+                entity_names = None
+                if sort_by == "entity":
+                    if curie_to_name is None:
+                        curie_to_name = get_curie_to_name_from_all_tets(db, str(reference_id))
+                    entity_names = curie_to_name
                 sorted_column_values = get_sorted_column_values(reference_id, db, sort_by, desc_sort,
                                                                 curie_name_map=entity_names)
                 if sorted_column_values:

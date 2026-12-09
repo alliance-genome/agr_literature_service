@@ -510,14 +510,17 @@ class TestTopicEntityTag:
         expected = ["e2663", "mn159", "N2", "unc-13", "WB:WBGene00000005"]
         with TestClient(app) as client, \
                 patch("agr_literature_service.api.crud.topic_entity_tag_crud.get_curie_to_name_from_all_tets",
-                      return_value=names):
+                      return_value=names) as name_lookup:
             for desc_sort, order in ((False, expected), (True, expected[::-1])):
+                name_lookup.reset_mock()
                 response = client.get(f"/topic_entity_tag/by_reference/{test_reference.new_ref_curie}"
                                       f"?sort_by=entity&desc_sort={str(desc_sort).lower()}&page=1&page_size=500",
                                       headers=auth_headers)
                 assert response.status_code == status.HTTP_200_OK, response.text[:300]
                 shown = [names.get(tag["entity"], tag["entity"]) for tag in response.json()]
                 assert shown == order, desc_sort
+                # one name lookup serves both the sort and the returned rows
+                assert name_lookup.call_count == 1, desc_sort
 
     def test_show_all_reference_tags_batch_single_vs_multi_tag(self, test_topic_entity_tag, auth_headers):  # noqa
         # The fixture reference carries ONE tag: topic ATP:0000122 with source
