@@ -36,6 +36,7 @@ from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
     submit_pdf_to_pdfx,
     poll_pdfx_status,
     download_pdfx_result,
+    log_method_download_failure,
     get_nxml_referencefile,
     is_main_source_converted,
     process_extracted_images,
@@ -455,7 +456,7 @@ def _convert_main_pdf_via_pdfx(  # pragma: no cover
 
             except Exception as e:
                 recover_session(db, e)
-                logger.error(f"Failed to download/upload {method} for {reference_curie}: {e}")
+                log_method_download_failure(method, reference_curie, e)
 
         store_pdfx_page_provenance(db, process_id, reference_curie=reference_curie,
                                    merged_file=merged_file, merged_markdown=merged_markdown,
