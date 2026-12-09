@@ -37,15 +37,16 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONCURRENCY = 4
 DEFAULT_POLL_INTERVAL = 2.0
 
-RunJob = Callable[[str, int, str, bool], None]
+# job_id, reference_id, reference_curie, overwrite_tei_md, overwrite_pdf_md
+RunJob = Callable[[str, int, str, bool, bool], None]
 
 
 def _default_run_job(job_id: str, reference_id: int, reference_curie: str,
-                     overwrite_tei_md: bool) -> None:
+                     overwrite_tei_md: bool, overwrite_pdf_md: bool) -> None:
     # imported here: it pulls in the database and the pdf2md code, which the
     # manager-only tests of this module do not need
     from agr_literature_service.api.utils.conversion_processor import run_conversion_job
-    run_conversion_job(job_id, reference_id, reference_curie, overwrite_tei_md)
+    run_conversion_job(job_id, reference_id, reference_curie, overwrite_tei_md, overwrite_pdf_md)
 
 
 class ConversionWorker:
@@ -81,20 +82,21 @@ class ConversionWorker:
         if job is None:
             return None
         future = self._executor.submit(self._run, job.job_id, job.reference_id,
-                                       job.reference_curie, job.overwrite_tei_md)
+                                       job.reference_curie, job.overwrite_tei_md,
+                                       job.overwrite_pdf_md)
         with self._running_lock:
             self._running[job.job_id] = future
         return job.job_id
 
     def _run(self, job_id: str, reference_id: int, reference_curie: str,
-             overwrite_tei_md: bool) -> None:
+             overwrite_tei_md: bool, overwrite_pdf_md: bool = False) -> None:
         logger.info(f"Running conversion job {job_id} for {reference_curie}")
         # the run's writes apply only while this worker still owns the job (Chris
         # Tabone's review): not after a shutdown re-queued it, nor after another
         # worker took it over
         with running_as(self.worker_id):
             try:
-                self.run_job(job_id, reference_id, reference_curie, overwrite_tei_md)
+                self.run_job(job_id, reference_id, reference_curie, overwrite_tei_md, overwrite_pdf_md)
             except Exception as exc:  # run_conversion_job never raises; a replacement might
                 logger.exception(f"Conversion job {job_id} raised")
                 self.manager.complete_job(job_id, success=False, error=str(exc))

@@ -143,6 +143,8 @@ class ConversionJob:
     # how many times the job was taken again after its worker disappeared
     resume_count: int = 0
     overwrite_tei_md: bool = False
+    # SCRUM-7108: convert every main PDF again, replacing its earlier conversion
+    overwrite_pdf_md: bool = False
     # the failed job this one was started after, if any
     previous_job_id: Optional[str] = None
 
@@ -352,7 +354,8 @@ class ConversionJobManager:
 
     def start_job(self, reference_id: int, reference_curie: str, user_id: str,
                   expected_source_files: Optional[List[Dict[str, Optional[str]]]] = None,
-                  retry: bool = True, overwrite_tei_md: bool = False) -> Tuple[ConversionJob, bool]:
+                  retry: bool = True, overwrite_tei_md: bool = False,
+                  overwrite_pdf_md: bool = False) -> Tuple[ConversionJob, bool]:
         """
         Atomically return the reference's active (queued or running) job, or queue a
         new one for the conversion worker, as ``(job, created)``.
@@ -373,7 +376,8 @@ class ConversionJobManager:
         caller reports the failure. A job started after a failure names it in
         ``previous_job_id``.
 
-        ``overwrite_tei_md`` is stored on the job for the worker that runs it.
+        ``overwrite_tei_md`` and ``overwrite_pdf_md`` are stored on the job for the
+        worker that runs it.
         """
         self._cleanup_now_and_then()
         with self._lock():
@@ -397,6 +401,7 @@ class ConversionJobManager:
                 user_id=user_id,
                 status="queued",
                 overwrite_tei_md=overwrite_tei_md,
+                overwrite_pdf_md=overwrite_pdf_md,
                 previous_job_id=previous.job_id if failed_before and previous is not None else None,
             )
             for ef in expected_source_files or []:

@@ -6,8 +6,10 @@ import os
 import shutil
 import tarfile
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import count
-from typing import Dict, List, Optional, Union
+from typing import Dict, Iterator, List, Optional, Set, Union
 from urllib.parse import quote
 
 import boto3  # type: ignore
@@ -931,6 +933,24 @@ def find_first_available_display_name(display_name: str, file_extension: str, re
     return display_name
 
 
+# SCRUM-7108: the md5sums file_upload_single receives while collect_uploaded_md5s is
+# active. A reference holds each file once, so an upload of a file the reference
+# already has reuses that row instead of adding one; this is how a caller can tell
+# which of its earlier rows a new conversion reused.
+_uploaded_md5s: ContextVar[Optional[Set[str]]] = ContextVar("uploaded_md5s", default=None)
+
+
+@contextmanager
+def collect_uploaded_md5s() -> Iterator[Set[str]]:
+    """Collect the md5sum of every file file_upload_single receives in this context."""
+    collected: Set[str] = set()
+    token = _uploaded_md5s.set(collected)
+    try:
+        yield collected
+    finally:
+        _uploaded_md5s.reset(token)
+
+
 def file_upload_single(db: Session, metadata: dict, file: UploadFile):  # pragma: no cover
     mod_abbreviation = metadata["mod_abbreviation"] if "mod_abbreviation" in metadata else None
     file.file.seek(0)
@@ -940,6 +960,9 @@ def file_upload_single(db: Session, metadata: dict, file: UploadFile):  # pragma
         md5sum_hash.update(byte_block)
         file_size += len(byte_block)
     md5sum = md5sum_hash.hexdigest()
+    collecting = _uploaded_md5s.get()
+    if collecting is not None:
+        collecting.add(md5sum)
     metadata["file_size"] = file_size
     folder = get_s3_folder_from_md5sum(md5sum)
     referencefile_instance: ReferencefileModel = db.query(ReferencefileModel).filter(
