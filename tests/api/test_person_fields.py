@@ -731,6 +731,76 @@ class TestPersonLookups:
             matches = [p for p in res.json() if p["person_id"] == person_id]
             assert len(matches) == 1
 
+    @staticmethod
+    def _person_with_names(client, auth_headers, display_name, names):
+        curie = client.post("/person/", json={"display_name": display_name},
+                            headers=auth_headers).json()['curie']
+        person_id = client.get(f"/person/{curie}", headers=auth_headers).json()["person_id"]
+        for name in names:
+            res = client.post(f"/person_name/person/{person_id}", json=name, headers=auth_headers)
+            assert res.status_code == status.HTTP_201_CREATED
+        return person_id
+
+    def test_by_name_matches_words_across_name_fields(self, db, auth_headers):  # noqa
+        with TestClient(app) as client:
+            person_id = self._person_with_names(client, auth_headers, "Quillon D. Vorpalix", [
+                {"first_name": "Quillon D.", "last_name": "Vorpalix", "is_primary": True},
+                {"first_name": "Quillon", "middle_name": "D", "last_name": "Vorpalix"}])
+            for query in ["Quillon Vorpalix", "Quillon D Vorpalix", "Q. Vorpalix", "q vorpalix",
+                          "Vorpalix Quillon", "vorp", "Vorpalix, Q."]:
+                res = client.get("/person/by_name", params={"name": query}, headers=auth_headers)
+                assert res.status_code == status.HTTP_200_OK
+                assert [p["person_id"] for p in res.json()] == [person_id], query
+            for query in ["Quillon Smith", "orpalix", "Quillon-D-Vorpalixx"]:
+                res = client.get("/person/by_name", params={"name": query}, headers=auth_headers)
+                assert res.json() == [], query
+
+    def test_by_name_matches_an_aka(self, db, auth_headers):  # noqa
+        with TestClient(app) as client:
+            person_id = self._person_with_names(client, auth_headers, "Plinth Frabjous", [
+                {"first_name": "Plinth", "last_name": "Frabjous", "is_primary": True},
+                {"first_name": "Plinth", "middle_name": "W", "last_name": "Frabjous"}])
+            res = client.get("/person/by_name", params={"name": "Plinth W Frabjous"}, headers=auth_headers)
+            assert [p["person_id"] for p in res.json()] == [person_id]
+
+    def test_by_name_words_must_match_one_name(self, db, auth_headers):  # noqa
+        with TestClient(app) as client:
+            self._person_with_names(client, auth_headers, "Tumtum Galumph", [
+                {"first_name": "Tumtum", "last_name": "Galumph", "is_primary": True},
+                {"first_name": "Uffish", "last_name": "Burble"}])
+            res = client.get("/person/by_name", params={"name": "Tumtum Burble"}, headers=auth_headers)
+            assert res.json() == []
+
+    def test_by_name_ranks_exact_then_primary_then_aka_and_limits(self, db, auth_headers):  # noqa
+        with TestClient(app) as client:
+            aka_only = self._person_with_names(client, auth_headers, "Aaa Other", [
+                {"first_name": "Aaa", "last_name": "Other", "is_primary": True},
+                {"first_name": "Callay", "last_name": "Snark"}])
+            primary = self._person_with_names(client, auth_headers, "Callay B. Snarkington", [
+                {"first_name": "Callay B.", "last_name": "Snarkington", "is_primary": True}])
+            exact = self._person_with_names(client, auth_headers, "Zzz Callay Snarkin", [
+                {"first_name": "Callay", "last_name": "Snarkin", "is_primary": True}])
+            res = client.get("/person/by_name", params={"name": "callay snarkin"}, headers=auth_headers)
+            assert [p["person_id"] for p in res.json()] == [exact, primary]
+            # the aka "Callay Snark" is an exact match, so it leads
+            res = client.get("/person/by_name", params={"name": "Callay Snark"}, headers=auth_headers)
+            assert [p["person_id"] for p in res.json()] == [aka_only, primary, exact]
+            # no exact match: display/primary matches (by display name), then aka-only
+            res = client.get("/person/by_name", params={"name": "Call Snar"}, headers=auth_headers)
+            assert [p["person_id"] for p in res.json()] == [primary, exact, aka_only]
+            res = client.get("/person/by_name", params={"name": "Callay Snark", "limit": 2},
+                             headers=auth_headers)
+            assert [p["person_id"] for p in res.json()] == [aka_only, primary]
+            res = client.get("/person/by_name", params={"name": "Callay", "limit": 0}, headers=auth_headers)
+            assert res.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    def test_by_name_treats_like_wildcards_as_text(self, db, auth_headers):  # noqa
+        with TestClient(app) as client:
+            for query in ["%", "_", "%a", "."]:
+                res = client.get("/person/by_name", params={"name": query}, headers=auth_headers)
+                assert res.status_code == status.HTTP_200_OK
+                assert res.json() == [], query
+
     def test_by_name_no_match_returns_empty_list(self, db, auth_headers):  # noqa
         with TestClient(app) as client:
             res = client.get(

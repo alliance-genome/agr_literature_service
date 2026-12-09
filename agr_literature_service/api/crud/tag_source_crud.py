@@ -101,6 +101,29 @@ def show_all_source(db: Session):
     return [jsonable_encoder(source) for source in db.query(TagSourceModel).all()]
 
 
+def get_validation_source(db: Session, tag_source_id: int, mod_abbreviation: str) -> TagSourceModel:
+    """The source a caller names for a curator verdict, instead of the ABC source (SCRUM-7102).
+
+    External tools such as the AI Curation assistant record verdicts under their own
+    source, so the ABC can tell them from a curator's click in the TET grid. The source
+    must exist (404), belong to the MOD the verdict is for (422), and have a validation
+    type (422): a verdict from a source with none would never validate anything.
+    """
+    source = db.query(TagSourceModel).filter(TagSourceModel.tag_source_id == tag_source_id).one_or_none()
+    if source is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"Cannot find the tag source {tag_source_id}")
+    source_mod = source.secondary_data_provider.abbreviation if source.secondary_data_provider else None
+    if source_mod != mod_abbreviation:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail=f"Tag source {tag_source_id} belongs to {source_mod}, not {mod_abbreviation}")
+    if source.validation_type is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail=f"Tag source {tag_source_id} has no validation type, so it cannot record "
+                                   "a verdict")
+    return source
+
+
 def get_or_create_abc_source(db: Session, mod_abbreviation: str) -> TagSourceModel:
     """Resolve the per-MOD ABC source used for grid validations and for curation
     status attribution (SCRUM-6518), creating

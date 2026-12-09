@@ -51,7 +51,7 @@ from agr_literature_service.api.schemas.topic_entity_tag_schemas import (TopicEn
 from agr_literature_service.lit_processing.utils.email_utils import send_email
 from agr_literature_service.api.crud.ateam_db_helpers import atp_return_invalid_ids
 from agr_literature_service.api.crud.user_utils import map_to_user_id, map_to_existing_user_id
-from agr_literature_service.api.crud.tag_source_crud import get_or_create_abc_source, \
+from agr_literature_service.api.crud.tag_source_crud import get_or_create_abc_source, get_validation_source, \
     CURATOR_VALIDATION_TYPE, CURATOR_VALIDATION_SOURCE_EVIDENCE_ASSERTION, CURATOR_VALIDATION_SOURCE_METHOD
 
 logger = logging.getLogger(__name__)
@@ -808,7 +808,10 @@ def calculate_validation_value_for_tag(topic_entity_tag_db_obj: TopicEntityTagMo
             tag for tag in validating_tag.validated_by
             if tag.tag_source.validation_type == validation_type and tag.topic_entity_tag_id not in
             validating_tags_added_ids]
-        additional_validating_tag_values = [tag.negated for tag in additional_validating_tags]
+        # SCRUM-7041: the walk goes on through the creator's own statements, but their
+        # verdicts don't count for this tag, not even two hops away.
+        additional_validating_tag_values = [tag.negated for tag in additional_validating_tags
+                                            if not self_validation(topic_entity_tag_db_obj, tag)]
         additional_validating_tag_ids = [tag.topic_entity_tag_id for tag in additional_validating_tags]
         validating_tags_values.extend(additional_validating_tag_values)
         validating_tags_added_ids.update(additional_validating_tag_ids)
@@ -1303,6 +1306,38 @@ def validate_new_tag_with_existing_tags(db, new_tag_obj: TopicEntityTagModel, re
                 add_validation_to_db(db, new_tag_obj, tag_in_db, pending_edges)
 
 
+def tag_validation_type(tag) -> Optional[str]:
+    """The validation type of a tag's source, for an ORM tag or a validate_tags row tuple.
+
+    The row tuples carry validation_type as a column and have no tag_source.
+    """
+    source = getattr(tag, "tag_source", None)
+    if source is not None:
+        return source.validation_type
+    return getattr(tag, "validation_type", None)
+
+
+def self_validation(tag_a, tag_b) -> bool:
+    """True when two tags are one person's statements by the same creator (SCRUM-7041).
+
+    Only authors and professional biocurators validate, and none of them validates
+    themselves: an ACKnowledge author's "no data" topic tag and the entity tags the same
+    author removed in that save say one thing once, not twice. This holds whatever the two
+    sources are, and for shared accounts such as unknown_author too: their tags may come
+    from one person, so they don't validate each other either.
+
+    A tag from an automated source (no validation type) is not anyone's statement, so the
+    creator of a validating tag may still validate it. caltech_pipeline, for example, created
+    both the WB classifier tags and the imported curator verdicts on them, and those verdicts
+    still validate the classifier tags. A tag with no creator is never treated as anyone's
+    own. created_by is the agent's label (automation name or person curie), unique per agent.
+    """
+    creator = tag_a.created_by
+    return (creator is not None and creator == tag_b.created_by
+            and tag_validation_type(tag_a) is not None
+            and tag_validation_type(tag_b) is not None)
+
+
 def add_validation_to_db(db: Session, validated_tag: TopicEntityTagModel, validating_tag: TopicEntityTagModel,
                          pending_edges: List[Tuple[int, int]]):
     """Record that ``validated_tag`` is validated by ``validating_tag``.
@@ -1320,7 +1355,12 @@ def add_validation_to_db(db: Session, validated_tag: TopicEntityTagModel, valida
     iterate towards and no order dependence. Evaluating it once over the final edge set
     gives the same answer as evaluating it after each insert, on strictly more complete
     input.
+
+    Every validation rule, in both directions, ends here, so this is where a pair of tags
+    that are one person's statements by the same creator is dropped (SCRUM-7041).
     """
+    if self_validation(validated_tag, validating_tag):
+        return
     # Logged at debug: this fires once per edge, and at INFO it was itself a measurable
     # part of the per-edge cost this ticket is about.
     logger.debug("Recording validation: tag %s validated by tag %s",
@@ -1414,7 +1454,9 @@ def validation_value_from_edge_map(tag: TopicEntityTagModel, validation_type: st
                 # closure for a validation type only runs through tags of that type.
                 continue
             visited.add(validating_id)
-            validating_negated_values.append(validating_tag.negated)
+            # SCRUM-7041: traversed, but the creator's own verdict doesn't count.
+            if not self_validation(tag, validating_tag):
+                validating_negated_values.append(validating_tag.negated)
             to_visit.append(validating_id)
     return decide_validation_value(
         tag.negated,
@@ -1468,6 +1510,8 @@ def validate_tags(db: Session, new_tag_obj: TopicEntityTagModel, validate_new_ta
             # projection -- these rows are column tuples, not ORM instances, and a missing
             # column raises KeyError rather than lazy-loading.
             TopicEntityTagModel.data_context,
+            # SCRUM-7041: add_validation_to_db drops a creator's own statements.
+            TopicEntityTagModel.created_by,
             TagSourceModel.validation_type
         ).join(
             TagSourceModel, TopicEntityTagModel.tag_source
@@ -3049,8 +3093,15 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
                    species: Optional[str] = None, created_by: Optional[str] = None,
                    date_created: Optional[datetime] = None,
                    date_updated: Optional[datetime] = None,
-                   data_context: Optional[str] = None) -> Dict[str, Any]:
+                   data_context: Optional[str] = None,
+                   tag_source_id: Optional[int] = None) -> Dict[str, Any]:
     """Write path for the grid's Validation column (SCRUM-6242 increment 5).
+
+    ``tag_source_id`` records the verdict under a caller's own source instead of the
+    MOD's ABC source (SCRUM-7102), so an external tool such as the AI Curation assistant
+    keeps its provenance. The verdict is looked up under that source, so each source
+    holds its own verdict per curator. The source must belong to the MOD and have a
+    validation type (see get_validation_source).
 
     ``data_context`` is the verdict's data context (SCRUM-6815), which the curator
     may pick in the grid's validation popup. Omitted, an existing verdict keeps its
@@ -3095,7 +3146,10 @@ def validate_topic(db: Session, reference_curie: str, topic: str, mod_abbreviati
     if data_context and atp_return_invalid_ids([data_context]):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"{data_context} is not valid.")
-    source = get_or_create_abc_source(db, mod_abbreviation)
+    if tag_source_id is not None:
+        source = get_validation_source(db, tag_source_id, mod_abbreviation)
+    else:
+        source = get_or_create_abc_source(db, mod_abbreviation)
     reference_id = get_reference_id_from_curie_or_id(db, reference_curie)
     # The values the verdict is stored with, derived exactly as create_tag derives
     # them. For SGD that can rewrite the topic: a topic that is also a display tag is

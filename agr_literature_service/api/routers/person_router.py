@@ -1,6 +1,6 @@
 from typing import List, Optional, Dict, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, Security, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, Security, status
 
 from sqlalchemy.orm import Session
 
@@ -110,14 +110,16 @@ def get_by_person_cross_reference(
 )
 def get_by_name(
     name: str,
+    limit: Optional[int] = Query(None, ge=1),
     user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
     db: Session = db_session,
 ):
     """
-    Find people by name. Returns a (possibly empty) list.
-    Implement the matching strategy (exact/ILIKE) inside person_crud.
+    Find people by name, best matches first. Every word of the query must start a
+    word of one of the person's names (display, primary or aka); case, periods,
+    commas and hyphens are ignored. Returns a (possibly empty) list, at most limit.
     """
-    return person_crud.find_by_name(db, name)
+    return person_crud.find_by_name(db, name, limit)
 
 
 @router.post(
