@@ -1046,9 +1046,17 @@ def _free_display_name(db: Session, reference_id: int, display_name: str,
 
 
 def _forced_reconversion_done(job: Optional[ConversionJob]) -> bool:
-    """The reference's last job was a forced reconversion (overwrite_pdf_md) that
-    succeeded: a request asking for one again reports it as converted."""
-    return job is not None and job.overwrite_pdf_md and job.status == "completed"
+    """The reference's last job was a forced reconversion (overwrite_pdf_md) whose
+    main PDFs all converted: a request asking for one again reports it as
+    converted instead of reconverting them. A job that failed only on a
+    supplement counts too; supplement failures are often permanent (an empty
+    PDFX result), and repeating the main conversion would not fix them."""
+    if job is None or not job.overwrite_pdf_md or job.is_active:
+        return False
+    if job.status == "completed":
+        return True
+    main_entries = [entry for entry in job.per_file_progress if entry.source_file_class == "main"]
+    return bool(main_entries) and all(entry.status == "success" for entry in main_entries)
 
 
 def _alert_if_worker_down() -> None:

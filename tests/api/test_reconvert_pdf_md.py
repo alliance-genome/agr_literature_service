@@ -26,7 +26,7 @@ from agr_literature_service.api.main import app
 from agr_literature_service.api.models import ReferenceModel, ReferencefileModel
 from agr_literature_service.api.schemas import ReferencefileSchemaPost
 from agr_literature_service.api.utils import conversion_processor as cp
-from agr_literature_service.api.utils.conversion_job_manager import conversion_manager
+from agr_literature_service.api.utils.conversion_job_manager import PerFileProgress, conversion_manager
 
 from .test_reference import test_reference  # noqa: F401
 from .test_mod import test_mod  # noqa: F401
@@ -134,6 +134,22 @@ class TestEndpoint:
         with patch.object(conversion_manager, "worker_alive", return_value=True), TestClient(app) as client:
             response = client.get(URL.format(curie) + "?overwrite_pdf_md=true", headers=auth_headers)
         assert response.status_code == status.HTTP_200_OK
+        assert response.json()["status"] == "converted"
+        assert conversion_manager.get_active_job_for_reference(_reference_id(db, curie)) is None
+
+    def test_a_forced_job_that_failed_only_on_a_supplement_is_not_repeated(
+            self, db, test_reference, auth_headers):  # noqa: F811
+        """The main PDF reconverted, a supplement failed (often for good, e.g. an empty PDFX
+        result): polling must not send the main PDF to PDFX again on every request."""
+        curie = test_reference.new_ref_curie
+        _pdfx_v1_paper(db, curie)
+        job, _ = conversion_manager.start_job(_reference_id(db, curie), curie, "user", overwrite_pdf_md=True)
+        job.per_file_progress = [PerFileProgress("paper", "main", status="success"),
+                                 PerFileProgress("s1", "supplement", status="failed", error="empty")]
+        conversion_manager._save_job(job)
+        conversion_manager.complete_job(job.job_id, success=False, error="supplement s1 failed")
+        with patch.object(conversion_manager, "worker_alive", return_value=True), TestClient(app) as client:
+            response = client.get(URL.format(curie) + "?overwrite_pdf_md=true", headers=auth_headers)
         assert response.json()["status"] == "converted"
         assert conversion_manager.get_active_job_for_reference(_reference_id(db, curie)) is None
 
@@ -346,3 +362,22 @@ class TestRunConversionJob:
         else:
             assert _rows(db, curie) == {("paper", "main", "pdf"),
                                         ("paper_merged", "converted_merged_main", "new_merged")}
+
+    def test_an_nxml_paper_keeps_its_tei_markdown(self, db, test_reference, s3_deletes):  # noqa: F811
+        """No main PDF is reconverted for a paper whose main is its nXML, so nothing replaces a
+        legacy TEI Markdown of its PDF either."""
+        curie = test_reference.new_ref_curie
+        _row(db, curie, "paper", "main", "pdf", "pdf", pdf_type="pdf")
+        _row(db, curie, "paper_tei", "converted_merged_main", "md", "tei_md")
+        _row(db, curie, "paper", "nXML", "nxml", "nxml")
+        _row(db, curie, "paper_nxml", "converted_merged_main", "md", "nxml_md")
+        with patch.object(cp, "SessionLocal", return_value=db), patch.object(db, "close"), \
+                patch.object(cp, "conversion_manager", MagicMock()), \
+                patch(f"{PDF2MD}._process_single_pdf_file") as process, \
+                patch(f"{PDF2MD}.sync_converted_file_mods_to_sources"), \
+                patch("agr_literature_service.api.crud.file_conversion_crud.transition_completed_text_convert_tags"), \
+                patch("agr_literature_service.lit_processing.embedding."
+                      "embedding_generation.maybe_generate_classifier_embeddings"):
+            cp.run_conversion_job("j1", _reference_id(db, curie), curie, overwrite_pdf_md=True)
+        process.assert_not_called()
+        assert ("paper_tei", "converted_merged_main", "tei_md") in _rows(db, curie)
