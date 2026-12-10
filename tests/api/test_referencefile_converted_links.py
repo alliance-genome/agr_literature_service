@@ -62,3 +62,16 @@ def test_derived_resolves_back_to_the_source_with_matching_extension():
 
 def test_derived_office_markdown_without_its_source_is_unresolved():
     assert _find_source_for_derived(XLSX_MD, [PDF, DOCX], {}) is None
+
+
+def test_nxml_and_pdf_markdown_of_one_paper_resolve_to_their_own_source():
+    # a PMC paper: a main PDF and an nXML with the same display_name (SCRUM-7110)
+    main_pdf = _rf("PMC123.1", "main", "pdf", 21)
+    nxml = _rf("PMC123.1", "nXML", "xml", 22)
+    nxml_md = _rf("PMC123.1_nxml", "converted_merged_main", "md", 23)
+    pdf_md = _rf("PMC123.1_merged", "converted_merged_main", "md", 24)
+    for files in ([main_pdf, nxml], [nxml, main_pdf]):  # whatever the order
+        everything = files + [nxml_md, pdf_md]
+        assert _find_source_for_derived(nxml_md, everything, {})["referencefile_id"] == 22
+        assert _find_source_for_derived(pdf_md, everything, {})["referencefile_id"] == 21
+    assert _find_source_for_derived(nxml_md, [main_pdf, nxml_md], {}) is None

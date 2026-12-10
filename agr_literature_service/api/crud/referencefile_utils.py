@@ -5,6 +5,7 @@ import boto3
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
+from agr_literature_service.api.crud.fulltext_index_utils import is_fulltext_md, schedule_fulltext_sync
 from agr_literature_service.api.models import ReferencefileModel
 from agr_literature_service.api.s3.delete import delete_file_in_bucket
 
@@ -45,8 +46,14 @@ def remove_file_from_s3(md5sum: str):  # pragma: no cover
 
 
 def remove_from_s3_and_db(db: Session, referencefile: ReferencefileModel):
+    reference_id = referencefile.reference_id
+    in_fulltext_index = is_fulltext_md(referencefile.file_class, referencefile.file_extension)
     copies = db.query(ReferencefileModel).filter(ReferencefileModel.md5sum == referencefile.md5sum).all()
     if len(copies) == 1:
         remove_file_from_s3(str(referencefile.md5sum))
     db.delete(referencefile)
     db.commit()
+    if in_fulltext_index:
+        # rebuild the reference's full-text document from the Markdown left, or
+        # delete it when this was the last one (SCRUM-7110)
+        schedule_fulltext_sync([reference_id])
