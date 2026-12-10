@@ -1,12 +1,17 @@
+import copy
+from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
-from typing import Dict, List, Any, Optional, cast
+from typing import Dict, List, Any, Optional, Set, cast
 import logging
 import re
 import unicodedata
 from datetime import datetime, date, time, timezone
+from time import perf_counter
 
-from elasticsearch import Elasticsearch
+from elasticsearch import Elasticsearch, helpers
 from agr_literature_service.api.config import config
+from agr_literature_service.api.crud import fulltext_search_crud
+from agr_literature_service.api.database.main import SessionLocal
 
 from fastapi import HTTPException, status
 
@@ -135,6 +140,9 @@ def search_references(
     tet_nested_facets_values: Optional[Dict] = None,
     tet_advanced_query: Optional[Dict] = None,
     sort: Optional[List[Dict[str, Any]]] = None,
+    fulltext_scope: Optional[str] = None,
+    include_fulltext_passages: bool = False,
+    fulltext_sources: Optional[List[str]] = None,
 ):
     has_any_input = any([
         query, facets_values, author_filter, date_pubmed_modified, date_pubmed_arrive,
@@ -145,6 +153,18 @@ def search_references(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="requested a search but no query/filters provided",
         )
+
+    # Full-text index (SCRUM-7110). Full text: the text is searched in the full
+    # text too. Sentence: the text and the selected entities are matched in
+    # single sentences of the full text only, so the text is not also matched
+    # against title/abstract.
+    fulltext_plan = None
+    if not return_facets_only:
+        fulltext_plan = fulltext_search_crud.plan_fulltext_search(
+            fulltext_scope, query, query_fields, tet_advanced_query, tet_nested_facets_values,
+            fulltext_sources)
+    if fulltext_plan is not None and fulltext_plan.scope == fulltext_search_crud.SCOPE_SENTENCE:
+        query = None
 
     if facets_limits is None:
         facets_limits = {}
@@ -425,8 +445,25 @@ def search_references(
 
     # --------------------------- Query building ---------------------------
 
+    # 0) Full text only (SCRUM-7110): the text is looked for in the papers' full
+    # text and supplements, never in their metadata; ranked by full-text score.
+    # (Sentence scope has already cleared query: its sentences pick the papers.)
+    if query and query_fields == fulltext_search_crud.FULLTEXT_FIELD:
+        fulltext_curies = fulltext_search_crud.paper_scope_curies(fulltext_plan) if fulltext_plan else []
+        # nothing in the metadata matched, so there is nothing to highlight there;
+        # and a highlighter given the curie list fails (automaton over its limit)
+        es_body.pop("highlight", None)
+        if fulltext_curies:
+            es_body["query"]["bool"].setdefault("must", []).append({"terms": {"curie.keyword": fulltext_curies}})
+            # paper_scope_curies lists the best first
+            es_body["query"]["bool"].setdefault("should", []).extend(fulltext_search_crud.rank_boost_clauses(
+                {curie: float(len(fulltext_curies) - i) for i, curie in enumerate(fulltext_curies)}))
+            es_body["query"]["bool"]["minimum_should_match"] = 0
+        else:
+            es_body["query"]["bool"].setdefault("must", []).append({"match_none": {}})
+
     # 1) ALL fields (or None)
-    if query and (query_fields == "All" or query_fields is None):
+    elif query and (query_fields == "All" or query_fields is None):
         q_raw = (query or "").strip()
         q_norm = normalize_user_query(q_raw)
         q_free = strip_orcid_prefix_for_free_text(q_norm)
@@ -452,6 +489,22 @@ def search_references(
         # Content-gate filter: drop queries that are just stopwords
         # ---------------------------
         cg = build_content_gate_filter(q_free)   # from search_ranking.py
+        if fulltext_plan is not None and fulltext_plan.scope == fulltext_search_crud.SCOPE_FULLTEXT:
+            # papers whose full text has the words also match, with a lower boost,
+            # and pass the content gate (which only looks at title/abstract/...)
+            fulltext_curies = fulltext_search_crud.paper_scope_curies(fulltext_plan)
+            if fulltext_curies:
+                in_fulltext = {"terms": {"curie.keyword": fulltext_curies}}
+                text_match = es_body["query"]["bool"]["must"]
+                # highlight the title/abstract matches only: a highlighter given the
+                # curie list turns it into an automaton far over its size limit
+                es_body["highlight"]["highlight_query"] = {"bool": {"must": copy.deepcopy(text_match)}}
+                es_body["query"]["bool"]["must"] = [{"bool": {"should": [
+                    {"bool": {"must": text_match}},
+                    {"constant_score": {"filter": in_fulltext, "boost": fulltext_search_crud.PAPER_SCOPE_BOOST}},
+                ], "minimum_should_match": 1}}]
+                if cg:
+                    cg = {"bool": {"should": [cg, in_fulltext], "minimum_should_match": 1}}
         if cg:
             ensure_structure(es_body)  # guarantees filter.bool.must exists
             es_body["query"]["bool"]["filter"]["bool"]["must"].append(cg)
@@ -496,7 +549,7 @@ def search_references(
         if core:
             es_body["query"]["bool"]["must"].append(nested_orcid_exact(core))
         else:
-            es_body["query"]["bool"]["must"].append({"match_none": {}})
+            es_body["query"]["bool"].setdefault("must", []).append({"match_none": {}})
 
     # 5) Alliance Curie
     elif query and query_fields == "Curie":
@@ -717,10 +770,186 @@ def search_references(
                 field_match_functions=field_match_functions,
             )
 
+    sentence_candidates: Dict[str, int] = {}
+    if fulltext_plan is not None and fulltext_plan.scope == fulltext_search_crud.SCOPE_SENTENCE:
+        sentence_candidates = _apply_sentence_scope(
+            es, es_body, fulltext_plan, rank_by_matches=not (sort or explicit_date_sort))
+
     # Execute
     res = es.search(index=config.ELASTICSEARCH_INDEX, body=es_body)
     formatted_results = process_search_results(res, wft_mod_abbreviations)
+    if fulltext_plan is not None:
+        _add_fulltext_passages(formatted_results, fulltext_plan, sentence_candidates, include_fulltext_passages)
     return formatted_results
+
+
+# Sentence scope: when the paper filters leave more papers than one curie filter
+# holds but at most this many, they are listed and intersected with the
+# full-text matches in the app instead.
+SENTENCE_SCOPE_MAX_FILTER_SET = 400000
+
+
+def _curies_passing(es, filter_query: Dict[str, Any], count: int) -> Set[str]:
+    """Curies (uppercase) of the reference index papers matching filter_query.
+    A terms aggregation split into partitions of under 60k terms, requested in
+    parallel: much faster than a scroll or a paged composite aggregation."""
+    partitions = max(1, -(-count * 12 // 10 // fulltext_search_crud.SENTENCE_SCOPE_MAX_PAPERS))
+
+    def partition(number: int) -> List[str]:
+        res = es.search(index=config.ELASTICSEARCH_INDEX, body={
+            "query": filter_query, "size": 0,
+            "aggs": {"curies": {"terms": {
+                "field": "curie.keyword", "size": fulltext_search_crud.SENTENCE_SCOPE_MAX_PAPERS,
+                "include": {"partition": number, "num_partitions": partitions}}}}})
+        return [bucket["key"].upper() for bucket in res["aggregations"]["curies"]["buckets"]]
+
+    curies: Set[str] = set()
+    with ThreadPoolExecutor(max_workers=min(partitions, 6)) as pool:
+        for part in pool.map(partition, range(partitions)):
+            curies.update(part)
+    return curies
+
+
+def _apply_sentence_scope(es, es_body: Dict[str, Any], plan, rank_by_matches: bool = True) -> Dict[str, int]:
+    """Restrict the reference search to the papers with a sentence meeting every
+    sentence condition (SCRUM-7110) and, unless the user picked a sort, rank them
+    by how many sentences match (most first, then newest). Returns
+    {curie: reference_id} of the papers.
+
+    The smaller side goes first: when the paper filters (facets, advanced-search
+    tags, dates) leave at most SENTENCE_SCOPE_MAX_PAPERS papers, only their full
+    text is searched; when they leave up to SENTENCE_SCOPE_MAX_FILTER_SET, the
+    full-text matches are intersected with them; otherwise (practically no
+    filter) the full text is searched first, capped, and the filters are applied
+    to what it finds."""
+    started = perf_counter()
+    max_papers = fulltext_search_crud.SENTENCE_SCOPE_MAX_PAPERS
+    # only which papers pass matters here, so no scoring (the query may carry
+    # recency and field-match scoring functions)
+    filter_query = {"constant_score": {"filter": copy.deepcopy(es_body["query"])}}
+    passing_filters = es.count(index=config.ELASTICSEARCH_INDEX, body={"query": filter_query})["count"]
+    plan.info["papers_passing_filters"] = passing_filters
+    restrict = None
+    filter_set = None
+    if passing_filters <= max_papers:
+        # A terms aggregation lists the papers about 10 times faster than a scroll
+        # (1.2 s vs 12 s for 47k papers on dev); max_papers stays under the
+        # default search.max_buckets (65,535). curie.keyword is normalized
+        # (lowercase) in the reference index; curies are uppercase in the full-text index.
+        res = es.search(index=config.ELASTICSEARCH_INDEX, body={
+            "query": filter_query, "size": 0,
+            "aggs": {"curies": {"terms": {"field": "curie.keyword", "size": max_papers}}}})
+        restrict = [bucket["key"].upper() for bucket in res["aggregations"]["curies"]["buckets"]]
+        plan.info["filters_first"] = True
+    elif passing_filters <= SENTENCE_SCOPE_MAX_FILTER_SET:
+        # Too many papers for one curie filter, but the filters still narrow the
+        # search: list them (paged) and keep the full-text matches among them, so
+        # nothing is lost to a cap taken before the filters.
+        listed = perf_counter()
+        filter_set = _curies_passing(es, filter_query, passing_filters)
+        plan.info["filters_intersected"] = True
+        plan.info["filters_list_ms"] = int((perf_counter() - listed) * 1000)
+    if filter_set is not None:
+        # search only those papers' full text, one curie filter per chunk, in parallel
+        searched = perf_counter()
+        scored: Dict[str, Any] = {}
+        ordered = sorted(filter_set)
+        chunks = [ordered[i:i + max_papers] for i in range(0, len(ordered), max_papers)]
+        with ThreadPoolExecutor(max_workers=min(len(chunks), 6) or 1) as pool:
+            for part in pool.map(lambda chunk: fulltext_search_crud.sentence_scope_candidates(
+                    plan, restrict_curies=chunk, with_scores=not plan.categories,
+                    max_papers=fulltext_search_crud.SENTENCE_SCOPE_MAX_CANDIDATES), chunks):
+                scored.update(part)
+        plan.info["candidate_papers"] = len(scored)
+        plan.info["candidates_ms"] = int((perf_counter() - searched) * 1000)
+    else:
+        scored = fulltext_search_crud.sentence_scope_candidates(
+            plan, restrict_curies=restrict, with_scores=not plan.categories,
+            max_papers=fulltext_search_crud.SENTENCE_SCOPE_MAX_CANDIDATES
+            if restrict is None and plan.categories else max_papers)
+    candidates = {curie: ref_id for curie, (ref_id, _) in scored.items()}
+    # the full-text score grows with the number of matching sentences
+    rank_values: Dict[str, float] = {curie: score for curie, (_, score) in scored.items()}
+    if candidates and plan.categories:
+        with SessionLocal() as db:
+            verified = fulltext_search_crud.matching_passages(
+                db, plan, list(candidates.values()), limit=0,
+                # candidates that passed the tag filters nearly all have tags
+                prefetch_sentences=restrict is not None or filter_set is not None)
+        candidates = {c: r for c, r in candidates.items() if r in verified}
+        # here the exact number of matching sentences is known
+        rank_values = {c: float(verified[r]["count"]) for c, r in candidates.items()}
+        plan.info["verified_papers"] = len(candidates)
+    if len(candidates) > max_papers:
+        # more papers than one curie filter can hold: keep the ones with most matches
+        keep = sorted(candidates, key=lambda c: rank_values[c], reverse=True)[:max_papers]
+        candidates = {c: candidates[c] for c in keep}
+        plan.info["truncated"] = True
+    plan.info["sentence_scope_ms"] = int((perf_counter() - started) * 1000)
+    plan.info["ranked_by"] = ("matching sentences" if plan.categories else "full-text score") \
+        if rank_by_matches else "requested sort"
+    # No text is matched against title/abstract in this scope, so there is nothing
+    # to highlight there; and a highlighter given the curie list below turns it
+    # into an automaton far over its size limit (failed at 60k curies).
+    es_body.pop("highlight", None)
+    # the query may already be wrapped for scoring, so wrap it again; the filters
+    # in it still apply to papers found full-text first
+    wrapped: Dict[str, Any] = {"bool": {"must": [es_body["query"]], "filter": [
+        {"terms": {"curie.keyword": list(candidates)}} if candidates else {"match_none": {}}]}}
+    if rank_by_matches and candidates:
+        wrapped["bool"]["should"] = fulltext_search_crud.rank_boost_clauses(
+            {c: rank_values[c] for c in candidates})
+        es_body["sort"] = [
+            {"_score": {"order": "desc"}},
+            {"date_published_start": {"order": "desc", "missing": "_last"}},
+            {"date_created": {"order": "desc", "missing": "_last"}},
+            {"curie.keyword": {"order": "asc"}},
+        ]
+        es_body.pop("rescore", None)
+    es_body["query"] = wrapped
+    return candidates
+
+
+def _describe_categories(categories) -> List[Dict[str, Any]]:
+    """Entity type / topic conditions with their ATP names and the class of their
+    highlights in the passages, for the search summary."""
+    curies = sorted({c.entity_type for c in categories if c.entity_type} | {t for c in categories for t in c.topics})
+    try:
+        names = get_map_ateam_curies_to_names("atpterm", curies) if curies else {}
+    except Exception:  # names are cosmetic: never fail the search for them
+        names = {}
+    return [{"entity_type": c.entity_type, "entity_type_name": names.get(c.entity_type or "", c.entity_type),
+             "topics": c.topics, "topic_names": [names.get(t, t) for t in c.topics],
+             "css_class": fulltext_search_crud.category_class(i)} for i, c in enumerate(categories)]
+
+
+def _add_fulltext_passages(results: Dict[str, Any], plan, sentence_candidates: Dict[str, int],
+                           include_passages: bool) -> None:
+    """Matching full-text sentences under each hit of the page, for signed-in users
+    only (copyright), plus how the full-text part of the search went."""
+    started = perf_counter()
+    hits = results.get("hits", [])
+    if include_passages and hits:
+        if plan.scope == fulltext_search_crud.SCOPE_SENTENCE:
+            ref_ids = [sentence_candidates[h["curie"]] for h in hits if h["curie"] in sentence_candidates]
+            with SessionLocal() as db:
+                found = fulltext_search_crud.matching_passages(db, plan, ref_ids)
+            for hit in hits:
+                match = found.get(sentence_candidates.get(hit["curie"], -1))
+                hit["fulltext_passages"] = match["passages"] if match else []
+                hit["fulltext_sentence_count"] = match["count"] if match else 0
+        else:
+            found_by_curie = fulltext_search_crud.paper_scope_passages([h["curie"] for h in hits], plan)
+            for hit in hits:
+                hit["fulltext_passages"] = found_by_curie.get(hit["curie"], [])
+    plan.info["passages_ms"] = int((perf_counter() - started) * 1000)
+    results["fulltext"] = {"scope": plan.scope, "keywords": plan.keywords,
+                           "sources": [s for s, f in fulltext_search_crud.SOURCE_FIELDS.items() if f in plan.fields],
+                           "entities": [{"entity_type": c.entity_type, "entities": c.entities, "names": c.names}
+                                        for c in plan.specific],
+                           "entity_types": [c.entity_type for c in plan.categories if c.entity_type],
+                           "categories": _describe_categories(plan.categories),
+                           **plan.info}
 
 
 # --------------------------- Results shaping ---------------------------

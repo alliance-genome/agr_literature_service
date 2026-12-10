@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session, subqueryload, joinedload
 from starlette.background import BackgroundTask
 from starlette.responses import FileResponse
 
+from agr_literature_service.api.crud.fulltext_index_utils import is_fulltext_md, schedule_fulltext_sync
 from agr_literature_service.api.crud.reference_utils import get_reference
 from agr_literature_service.api.crud.referencefile_utils import read_referencefile_db_obj, \
     get_s3_folder_from_md5sum, remove_from_s3_and_db
@@ -298,11 +299,33 @@ def _find_source_for_derived(ref_file: ReferencefileModel, all_files: List[Refer
     for suffix in _CONVERTED_DISPLAY_NAME_SUFFIXES:
         if display_name.endswith(suffix):
             base = display_name[: len(display_name) - len(suffix)]
+            # A PMC paper often has a PDF and an nXML with the same display_name:
+            # "_nxml" Markdown comes from the nXML, every other suffix from the PDF.
+            suffix_classes = source_classes & {"nXML"} if suffix == "_nxml" else source_classes - {"nXML"}
             for cand in all_files:
-                if (cand.file_class in source_classes and cand.display_name == base
+                if (cand.file_class in suffix_classes and cand.display_name == base
                         and _office_suffix_for_source(cand) is None):
                     return _source_dict(cand)
     return None
+
+
+def sources_of_converted_files(db: Session, referencefile_ids: List[int]) -> Dict[int, Optional[dict]]:
+    """{referencefile_id: source dict or None} for converted Markdown files: the
+    PDF / nXML / Office file each was converted from (see
+    _find_source_for_derived). One query for all the files' references."""
+    ids = sorted({int(i) for i in referencefile_ids if i is not None})
+    if not ids:
+        return {}
+    reference_ids = select(ReferencefileModel.reference_id).where(ReferencefileModel.referencefile_id.in_(ids))
+    files = db.query(ReferencefileModel).filter(ReferencefileModel.reference_id.in_(reference_ids)).all()
+    by_reference: Dict[int, List[ReferencefileModel]] = {}
+    for rf in files:
+        by_reference.setdefault(int(rf.reference_id), []).append(rf)
+    out: Dict[int, Optional[dict]] = {}
+    for rf in files:
+        if int(rf.referencefile_id) in ids:
+            out[int(rf.referencefile_id)] = _find_source_for_derived(rf, by_reference[int(rf.reference_id)], {})
+    return out
 
 
 def get_referencefiles_by_md5(db: Session, md5sum: str) -> List[dict]:
@@ -496,9 +519,17 @@ def patch(db: Session, referencefile_id: int, request):
                                          request.get("pdf_type", referencefile.pdf_type),
                                          request.get("file_publication_status", referencefile.file_publication_status),
                                          True)
+    was_fulltext_md = is_fulltext_md(referencefile.file_class, referencefile.file_extension)
+    old_reference_id = referencefile.reference_id
     for field, value in request.items():
         setattr(referencefile, field, value)
     db.commit()
+    # a merged Markdown file moved to another reference, or re-classed into or out
+    # of the merged classes: rebuild the full-text documents involved (SCRUM-7110)
+    fulltext_fields = {"reference_id", "file_class", "file_extension", "md5sum"}
+    if (was_fulltext_md or is_fulltext_md(referencefile.file_class, referencefile.file_extension)) \
+            and fulltext_fields & set(request):
+        schedule_fulltext_sync([old_reference_id, referencefile.reference_id])
     return {"message": messageEnum.updated}
 
 
@@ -671,6 +702,8 @@ def merge_referencefiles(db: Session,
         resync_embeddings_access_for_source,
     )
     delete_embeddings_for_source(db, losing_referencefile.referencefile_id)
+    losing_fulltext_reference_id = losing_referencefile.reference_id \
+        if is_fulltext_md(losing_referencefile.file_class, losing_referencefile.file_extension) else None
     # call destroy on losing_referencefile or something else because it needs mod_access, and that will remove from s3 ?
     db.delete(losing_referencefile)
 
@@ -679,6 +712,10 @@ def merge_referencefiles(db: Session,
             exclude_unset=True))
 
     db.commit()
+    # the losing merged Markdown is gone (patch above already handles a winning
+    # file that moved reference): rebuild that reference's full-text document
+    # (SCRUM-7110)
+    schedule_fulltext_sync([losing_fulltext_reference_id])
     # The winning referencefile may have gained mod associations: propagate the
     # access change to any embedding parquets derived from it.
     resync_embeddings_access_for_source(db, winning_referencefile_id)
@@ -1028,6 +1065,10 @@ def file_upload_single(db: Session, metadata: dict, file: UploadFile):  # pragma
                                           folder=folder, object_name=md5sum + ".gz", ExtraArgs=extra_args)
             finally:
                 cleanup_temp_dir(temp_dir)
+        if is_fulltext_md(referencefile_instance.file_class, referencefile_instance.file_extension):
+            # new merged Markdown: rebuild the reference's full-text document
+            # from all its current Markdown files (SCRUM-7110)
+            schedule_fulltext_sync([referencefile_instance.reference_id])
     return referencefile_instance
 
 
