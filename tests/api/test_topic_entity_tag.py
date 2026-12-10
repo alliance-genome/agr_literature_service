@@ -491,6 +491,37 @@ class TestTopicEntityTag:
                 assert response.status_code == status.HTTP_200_OK, (sort_by, response.text[:300])
                 assert len(response.json()) == 2, sort_by
 
+    def test_sort_by_entity_orders_rows_by_the_names_shown(self, db, test_reference, test_tag_source, auth_headers):  # noqa
+        # SCRUM-7001: the entity sort resolved names with the ATP entity_type, got none,
+        # and ordered by curie (WBGene -> WBStrain -> WBVar, then by number). It now uses
+        # the same names as the table, case-insensitively; an unnamed entity sorts by curie.
+        reference_id = db.query(ReferenceModel.reference_id).filter_by(curie=test_reference.new_ref_curie).scalar()
+        names = {"WB:WBGene00000001": "unc-13", "WB:WBStrain00000002": "N2",
+                 "WB:WBVar00000003": "e2663", "WB:WBVar00000004": "mn159"}
+        entities = list(names) + ["WB:WBGene00000005"]  # no name: sorts as its curie
+        for entity in entities:
+            entity_type = "ATP:0000005" if "WBGene" in entity else "ATP:0000027"
+            db.add(TopicEntityTagModel(reference_id=reference_id, topic="ATP:0000122", entity=entity,
+                                       entity_type=entity_type, entity_id_validation="alliance",
+                                       species="NCBITaxon:6239", tag_source_id=test_tag_source.new_source_id,
+                                       negated=False, data_novelty="ATP:0000335", data_context="ATP:0000405"))
+        db.commit()
+        load_name_to_atp_and_relationships_mock()
+        expected = ["e2663", "mn159", "N2", "unc-13", "WB:WBGene00000005"]
+        with TestClient(app) as client, \
+                patch("agr_literature_service.api.crud.topic_entity_tag_crud.get_curie_to_name_from_all_tets",
+                      return_value=names) as name_lookup:
+            for desc_sort, order in ((False, expected), (True, expected[::-1])):
+                name_lookup.reset_mock()
+                response = client.get(f"/topic_entity_tag/by_reference/{test_reference.new_ref_curie}"
+                                      f"?sort_by=entity&desc_sort={str(desc_sort).lower()}&page=1&page_size=500",
+                                      headers=auth_headers)
+                assert response.status_code == status.HTTP_200_OK, response.text[:300]
+                shown = [names.get(tag["entity"], tag["entity"]) for tag in response.json()]
+                assert shown == order, desc_sort
+                # one name lookup serves both the sort and the returned rows
+                assert name_lookup.call_count == 1, desc_sort
+
     def test_show_all_reference_tags_batch_single_vs_multi_tag(self, test_topic_entity_tag, auth_headers):  # noqa
         # The fixture reference carries ONE tag: topic ATP:0000122 with source
         # method "phenotype neural network". Combining the topic it DOES carry
