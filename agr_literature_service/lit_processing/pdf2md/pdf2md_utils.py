@@ -621,7 +621,7 @@ def pending_office_supplement_sources(
     mod_abbreviation: Optional[str] = None,
 ) -> List[ReferencefileModel]:
     """
-    Return the Office supplements (xlsx / docx) of a reference whose
+    Return the Office and text supplements (xlsx / docx / csv / tsv / txt) of a reference whose
     ``converted_merged_supplement`` output is missing. Same per-source dedup
     and optional MOD filter as ``pending_supplement_sources``.
     """
@@ -2218,7 +2218,7 @@ def process_office_to_markdown(  # pragma: no cover
         extension = (office_ref_file.file_extension or "").lower()
         source_format = OFFICE_SUPPLEMENT_FORMATS.get(extension)
         if source_format is None:
-            return False, f"Unsupported Office extension '{extension}'"
+            return False, f"Unsupported supplement extension '{extension}'"
 
         # Same S3 layout as every referencefile; the helper gunzips when needed.
         content = download_xml_from_s3(s3_client, office_ref_file.md5sum)
@@ -2229,7 +2229,7 @@ def process_office_to_markdown(  # pragma: no cover
         markdown = convert(content, source_format=source_format, title=office_ref_file.display_name)
         md_bytes = markdown.encode("utf-8")
         if len(md_bytes) < 10:
-            return False, "Office conversion produced empty or minimal content"
+            return False, "Supplement conversion produced empty or minimal content"
 
         output_display_name = office_converted_display_name(office_ref_file)
         metadata = {
@@ -2252,14 +2252,14 @@ def process_office_to_markdown(  # pragma: no cover
             upload_if_already_converted=True
         )
         logger.info(
-            f"Uploaded Office-derived markdown for {reference_curie} "
+            f"Uploaded supplement-derived markdown for {reference_curie} "
             f"({extension} referencefile_id={office_ref_file.referencefile_id})"
         )
         return True, None
 
     except Exception as e:
         recover_session(db, e)
-        error_msg = f"Office->markdown failed: {e}"
+        error_msg = f"Supplement->markdown failed: {e}"
         logger.error(
             f"{error_msg} (reference_curie={reference_curie}, "
             f"display_name={office_ref_file.display_name})"
@@ -2274,7 +2274,7 @@ def process_supplemental_office_files(  # pragma: no cover
     mod_abbreviation: Optional[str] = None,
 ) -> Tuple[int, int, List[str]]:
     """
-    Convert the pending Office supplements (xlsx / docx) of a reference to
+    Convert the pending Office and text supplements (xlsx / docx / csv / tsv / txt) of a reference to
     Markdown in-process. Batch counterpart of ``process_supplemental_pdfs``:
     same eligibility gate (``ELIGIBLE_SUPPLEMENT_MODS``), same per-source
     dedup and MOD filter, no PDFX token needed.
@@ -2292,7 +2292,7 @@ def process_supplemental_office_files(  # pragma: no cover
         return 0, 0, []
 
     logger.info(
-        f"Processing {len(pending)} pending Office supplement(s) for {reference_curie}"
+        f"Processing {len(pending)} pending Office/text supplement(s) for {reference_curie}"
     )
     succeeded = 0
     failed = 0
