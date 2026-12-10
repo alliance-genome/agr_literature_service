@@ -2,7 +2,8 @@
 SCRUM-6589_convert_office_supplements.py
 ========================================
 
-Backfill: convert the Office supplements (xlsx / xlsm / docx / docm) of the
+Backfill: convert the Office supplements (xlsx / xlsm / docx / docm), and
+since SCRUM-7074 the text supplements (csv / tsv / txt), of the
 papers added to a MOD corpus in the given years to ABC Markdown, through the same
 in-process path the on-demand conversion endpoint and the pdf2md cron use
 (``process_office_to_markdown``). Each file produces one
@@ -35,8 +36,11 @@ is also in RGD's, one that entered only RGD's and/or AGR's is not.
 This is deliberately wider than the pipeline's WB/ZFIN/FB supplement-PDF
 rule, which is unchanged. Files that already have their converted row are
 skipped (same per-source dedup as the pipeline).
-``htp_supplement`` rows are never selected. tsv / csv / txt supplements are
-NOT covered: the parser has no reader for them yet.
+``htp_supplement`` rows are never selected (that keeps out csv / tsv / txt
+files over 0.5 MB), nor PMC's full-text ``.txt`` files (file_class ``txt``).
+csv / tsv / txt supplements are covered since SCRUM-7074 (parser 1.9.0):
+rerunning with the same ``--year`` converts them and skips the Office files
+already converted.
 
 Like the cron, the background job and the inline endpoint, the script
 generates classifier embeddings once per reference after its Office

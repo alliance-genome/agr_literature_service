@@ -23,8 +23,8 @@ def mgr(tmp_path):
 
 
 def _completing_run(manager, ran):
-    def run(job_id, reference_id, reference_curie, overwrite_tei_md):
-        ran.append((job_id, reference_id, reference_curie, overwrite_tei_md))
+    def run(job_id, reference_id, reference_curie, overwrite_tei_md, overwrite_pdf_md):
+        ran.append((job_id, reference_id, reference_curie, overwrite_tei_md, overwrite_pdf_md))
         manager.complete_job(job_id, success=True)
     return run
 
@@ -43,9 +43,18 @@ class TestConversionWorker:
         worker = ConversionWorker(mgr, run_job=_completing_run(mgr, ran))
         assert worker.step() == job.job_id
         _wait_done(worker)
-        assert ran == [(job.job_id, 3, "AGRKB:3", True)]
+        assert ran == [(job.job_id, 3, "AGRKB:3", True, False)]
         assert mgr.get_job(job.job_id).status == "completed"
         assert worker.step() is None
+
+    def test_step_passes_overwrite_pdf_md(self, mgr):
+        """SCRUM-7108: a forced reconversion reaches run_conversion_job."""
+        ran = []
+        job, _ = mgr.start_job(4, "AGRKB:4", "user", overwrite_pdf_md=True)
+        worker = ConversionWorker(mgr, run_job=_completing_run(mgr, ran))
+        worker.step()
+        _wait_done(worker)
+        assert ran == [(job.job_id, 4, "AGRKB:4", False, True)]
 
     def test_step_respects_concurrency(self, mgr):
         release = threading.Event()

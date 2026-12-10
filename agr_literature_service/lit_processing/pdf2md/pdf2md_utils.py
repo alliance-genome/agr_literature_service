@@ -23,7 +23,8 @@ from sqlalchemy import desc, func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from agr_abc_document_parsers import convert_office_to_markdown, convert_xml_to_markdown
+from agr_abc_document_parsers import convert_office_to_markdown, convert_text_to_markdown, \
+    convert_xml_to_markdown
 
 from agr_literature_service.api.crud.referencefile_crud import (
     PAGE_PROVENANCE_FILE_CLASSES, download_file, file_upload, find_first_available_display_name
@@ -134,13 +135,22 @@ ELIGIBLE_SUPPLEMENT_MODS: frozenset = frozenset({"WB", "ZFIN", "FB"})
 # Office supplements (SCRUM-6589): Word and Excel supplement files are converted
 # to Markdown in-process with agr_abc_document_parsers (no PDFX round-trip),
 # the same way nXML is. Maps the referencefile extension to the parser's
-# source format. Large tabular files are classed ``htp_supplement`` at ingest
-# (SCRUM-6612), so they never reach this path.
+# source format. Text supplements (SCRUM-7074) take the same path:
+# .csv/.tsv become one table, .txt paragraphs (or a table when tab-delimited),
+# via convert_text_to_markdown. Large tabular and text files are classed
+# ``htp_supplement`` at ingest (SCRUM-6612: over 0.5 MB for csv/tsv/txt), so
+# they never reach this path.
+TEXT_SUPPLEMENT_FORMATS: Dict[str, str] = {
+    "csv": "csv",
+    "tsv": "tsv",
+    "txt": "txt",
+}
 OFFICE_SUPPLEMENT_FORMATS: Dict[str, str] = {
     "xlsx": "xlsx",
     "xlsm": "xlsx",
     "docx": "docx",
     "docm": "docx",
+    **TEXT_SUPPLEMENT_FORMATS,
 }
 
 
@@ -179,9 +189,14 @@ _PDF_MERGED_SUFFIX = "_merged"
 _TEI_SUFFIX = "_tei"
 
 
-def _converted_main_suffixes(is_nxml: bool, ignore_tei_derived: bool) -> List[str]:
+def _converted_main_suffixes(is_nxml: bool, ignore_tei_derived: bool,
+                             ignore_pdf_derived: bool = False) -> List[str]:
     if is_nxml:
         return [_NXML_SUFFIX]
+    # SCRUM-7108: ignore_pdf_derived reconverts a main PDF whatever Markdown it
+    # already has (PDFX or TEI); nXML conversions are never ignored
+    if ignore_pdf_derived:
+        return []
     suffixes = [_PDF_MERGED_SUFFIX]
     if not ignore_tei_derived:
         suffixes.append(_TEI_SUFFIX)
@@ -202,17 +217,22 @@ def is_main_source_converted(
     *,
     is_nxml: bool,
     ignore_tei_derived: bool = False,
+    ignore_pdf_derived: bool = False,
 ) -> bool:
     """
     Has the given main-side source file already produced a converted_merged_main
     Markdown row? Matches by display_name suffix:
     ``{source_display_name}_nxml`` for nXML sources, ``{source_display_name}_merged``
     for main PDFs (plus legacy ``_tei`` rows unless ``ignore_tei_derived=True``).
+    With ``ignore_pdf_derived=True`` a main PDF never counts as converted
+    (SCRUM-7108); nXML sources are unaffected.
     """
     expected_names = [
         f"{source_display_name}{suffix}"
-        for suffix in _converted_main_suffixes(is_nxml, ignore_tei_derived)
+        for suffix in _converted_main_suffixes(is_nxml, ignore_tei_derived, ignore_pdf_derived)
     ]
+    if not expected_names:
+        return False
     return (
         db.query(ReferencefileModel)
         .filter(
@@ -359,6 +379,7 @@ def pending_main_sources(
     prefer_nxml: bool = True,
     ignore_tei_derived: bool = False,
     mod_abbreviation: Optional[str] = None,
+    ignore_pdf_derived: bool = False,
 ) -> List[PendingMainSource]:
     """
     Return the main-side source files for a reference whose converted
@@ -382,6 +403,10 @@ def pending_main_sources(
     MOD-specific PDFs are excluded so each MOD's text_convert_job only
     processes its own files. ``mod_abbreviation=None`` disables the
     filter (any file is eligible).
+
+    ``ignore_pdf_derived`` returns every main PDF, converted or not, so the
+    caller reconverts it (SCRUM-7108). A reference with an nXML source is
+    unaffected: its main stays the nXML conversion.
     """
     pending: List[PendingMainSource] = []
 
@@ -402,6 +427,7 @@ def pending_main_sources(
         if not is_main_source_converted(
             db, reference_id, pdf.display_name,
             is_nxml=False, ignore_tei_derived=ignore_tei_derived,
+            ignore_pdf_derived=ignore_pdf_derived,
         ):
             pending.append({"kind": "pdf", "ref_file": pdf})
     return pending
@@ -595,7 +621,7 @@ def pending_office_supplement_sources(
     mod_abbreviation: Optional[str] = None,
 ) -> List[ReferencefileModel]:
     """
-    Return the Office supplements (xlsx / docx) of a reference whose
+    Return the Office and text supplements (xlsx / docx / csv / tsv / txt) of a reference whose
     ``converted_merged_supplement`` output is missing. Same per-source dedup
     and optional MOD filter as ``pending_supplement_sources``.
     """
@@ -865,6 +891,23 @@ def poll_pdfx_status(
     # PDFX does not cancel the job; say so, since a retry with a longer wait may then succeed.
     raise TimeoutError(f"PDFX job {process_id} timed out after {timeout} seconds; PDFX may still "
                        f"complete it (set PDFX_POLL_TIMEOUT to wait longer)")
+
+
+def log_method_download_failure(method: str, reference_curie: str, error: Exception) -> None:
+    """Log a failed download or upload of one PDFX method's Markdown.
+
+    SCRUM-7111: PDFX v2 (2026-12-08) is Docling only, so it has no output for
+    some of the extractors the ABC asks for (grobid, marker): those downloads
+    get a 404. That is expected and logged at INFO; an ERROR for each would
+    reach the log alerts twice per converted paper. Any other failure, and any
+    failure for the merged Markdown (which fails the conversion), stays ERROR.
+    """
+    response = getattr(error, "response", None)
+    if (method != "merged" and isinstance(error, requests.HTTPError)
+            and response is not None and response.status_code == 404):
+        logger.info(f"PDFX produced no {method} output for {reference_curie}")
+        return
+    logger.error(f"Failed to download/upload {method} for {reference_curie}: {error}")
 
 
 def download_pdfx_result(process_id: str, method: str) -> bytes:  # pragma: no cover
@@ -1831,7 +1874,7 @@ def _process_single_pdf_file(  # pragma: no cover
 
         except Exception as e:
             recover_session(db, e)
-            logger.error(f"Failed to download/upload {method} for {reference_curie}: {e}")
+            log_method_download_failure(method, reference_curie, e)
 
     store_pdfx_page_provenance(db, process_id, reference_curie=reference_curie,
                                merged_file=merged_file, merged_markdown=merged_markdown,
@@ -2152,11 +2195,13 @@ def process_office_to_markdown(  # pragma: no cover
     s3_client=None
 ) -> Tuple[bool, Optional[str]]:
     """
-    Convert an Office supplement (xlsx / docx) to Markdown and store the result.
+    Convert an Office (xlsx / docx) or text (csv / tsv / txt) supplement to
+    Markdown and store the result.
 
     The file is downloaded from S3, converted in-process with
-    agr_abc_document_parsers.convert_office_to_markdown (the supplement's
-    display_name becomes the Markdown H1), and the result is uploaded with
+    agr_abc_document_parsers.convert_office_to_markdown, or
+    convert_text_to_markdown for text files (the supplement's display_name
+    becomes the Markdown H1), and the result is uploaded with
     file_class='converted_merged_supplement' and the
     ``{display_name}_{extension}`` display_name (see
     ``office_converted_display_name``), so the on-demand endpoint, show_all,
@@ -2173,19 +2218,18 @@ def process_office_to_markdown(  # pragma: no cover
         extension = (office_ref_file.file_extension or "").lower()
         source_format = OFFICE_SUPPLEMENT_FORMATS.get(extension)
         if source_format is None:
-            return False, f"Unsupported Office extension '{extension}'"
+            return False, f"Unsupported supplement extension '{extension}'"
 
         # Same S3 layout as every referencefile; the helper gunzips when needed.
         content = download_xml_from_s3(s3_client, office_ref_file.md5sum)
         if not content:
             return False, "Empty file content returned from S3"
 
-        markdown = convert_office_to_markdown(
-            content, source_format=source_format, title=office_ref_file.display_name,
-        )
+        convert = convert_text_to_markdown if extension in TEXT_SUPPLEMENT_FORMATS else convert_office_to_markdown
+        markdown = convert(content, source_format=source_format, title=office_ref_file.display_name)
         md_bytes = markdown.encode("utf-8")
         if len(md_bytes) < 10:
-            return False, "Office conversion produced empty or minimal content"
+            return False, "Supplement conversion produced empty or minimal content"
 
         output_display_name = office_converted_display_name(office_ref_file)
         metadata = {
@@ -2208,14 +2252,14 @@ def process_office_to_markdown(  # pragma: no cover
             upload_if_already_converted=True
         )
         logger.info(
-            f"Uploaded Office-derived markdown for {reference_curie} "
+            f"Uploaded supplement-derived markdown for {reference_curie} "
             f"({extension} referencefile_id={office_ref_file.referencefile_id})"
         )
         return True, None
 
     except Exception as e:
         recover_session(db, e)
-        error_msg = f"Office->markdown failed: {e}"
+        error_msg = f"Supplement->markdown failed: {e}"
         logger.error(
             f"{error_msg} (reference_curie={reference_curie}, "
             f"display_name={office_ref_file.display_name})"
@@ -2230,7 +2274,7 @@ def process_supplemental_office_files(  # pragma: no cover
     mod_abbreviation: Optional[str] = None,
 ) -> Tuple[int, int, List[str]]:
     """
-    Convert the pending Office supplements (xlsx / docx) of a reference to
+    Convert the pending Office and text supplements (xlsx / docx / csv / tsv / txt) of a reference to
     Markdown in-process. Batch counterpart of ``process_supplemental_pdfs``:
     same eligibility gate (``ELIGIBLE_SUPPLEMENT_MODS``), same per-source
     dedup and MOD filter, no PDFX token needed.
@@ -2248,7 +2292,7 @@ def process_supplemental_office_files(  # pragma: no cover
         return 0, 0, []
 
     logger.info(
-        f"Processing {len(pending)} pending Office supplement(s) for {reference_curie}"
+        f"Processing {len(pending)} pending Office/text supplement(s) for {reference_curie}"
     )
     succeeded = 0
     failed = 0
