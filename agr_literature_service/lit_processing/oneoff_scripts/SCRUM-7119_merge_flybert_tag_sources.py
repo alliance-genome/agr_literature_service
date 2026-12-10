@@ -7,17 +7,21 @@ annotation_helper uses now). FlyBase asked for one source for everything FlyBERT
 
 Each tag of the old source is
 * deleted when the current source already has the same tag on the reference (same topic, entity
-  type, entity and negated): the current source's tag is kept, and revalidating the reference
-  gives it any curator validation the deleted copy had;
+  type, entity and negated): the current source's tag is kept;
 * otherwise moved to the current source (its tag_source_id changes; the tag keeps its id, so its
   validation edges stay).
 Two old-source tags that would be the same tag once moved are treated the same way: the first is
 moved, the others deleted.
 
+Moving a tag needs no revalidation: it keeps its id and its validation edges, and both sources are
+automated (no validation type), so nothing validation looks at changes. Only deleting a tag can
+lose a validation edge (ON DELETE CASCADE), so a reference is revalidated only when a tag deleted
+from it had one, which rebuilds the edge on the kept tag. On production none of the duplicates has
+an edge (2026-12-10).
+
 Changes go through the ORM, so the version table records them. A reference's changes are
-committed together and the reference is then revalidated, so an interrupted run leaves every
-reference it reached consistent and a rerun finds only what is left. Each change is logged to
-SCRUM-7119_merged_tags_<env>.tsv.
+committed together, so an interrupted run leaves every reference it reached consistent and a
+rerun finds only what is left. Each change is logged to SCRUM-7119_merged_tags_<env>.tsv.
 
 With --delete-source the old tag source is deleted afterwards, but only when no tag uses it any
 more: topic_entity_tag.tag_source_id is ON DELETE CASCADE, so deleting a source that still has
@@ -32,7 +36,7 @@ import argparse
 import logging
 import os
 from collections import defaultdict
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -68,6 +72,15 @@ OLD_TAGS = text("""
     JOIN   reference r ON r.id = o.reference_id
     WHERE  o.tag_source_id = :old
     ORDER  BY o.reference_id, o.id
+""")
+
+
+VALIDATED_TAGS = text("""
+    SELECT validated_topic_entity_tag_id FROM topic_entity_tag_validation
+    WHERE  validated_topic_entity_tag_id = ANY(:ids)
+    UNION
+    SELECT validating_topic_entity_tag_id FROM topic_entity_tag_validation
+    WHERE  validating_topic_entity_tag_id = ANY(:ids)
 """)
 
 
@@ -130,6 +143,13 @@ def plan_changes(rows: List[TagRow]) -> List[Change]:
     return changes
 
 
+def tags_with_validation_edges(db: Session, tag_ids: List[int]) -> Set[int]:
+    """The tags among tag_ids that validate, or are validated by, another tag."""
+    if not tag_ids:
+        return set()
+    return {row[0] for row in db.execute(VALIDATED_TAGS, {"ids": tag_ids})}
+
+
 def count_dataset_entries(db: Session, tag_ids: List[int]) -> int:
     """ML dataset entries citing a tag to delete; the deletion sets their support to NULL."""
     if not tag_ids:
@@ -150,8 +170,7 @@ def delete_old_source(db: Session, old_source_id: int) -> bool:
     return True
 
 
-def run(db: Session, apply: bool, delete_source: bool = False, revalidate: bool = True,
-        out_dir: str = ".") -> Dict[str, int]:
+def run(db: Session, apply: bool, delete_source: bool = False, out_dir: str = ".") -> Dict[str, int]:
     old_source_id = find_source(db, *OLD_SOURCE)
     current_source_id = find_source(db, *CURRENT_SOURCE)
     changes = plan_changes(find_old_tags(db, old_source_id, current_source_id))
@@ -159,14 +178,18 @@ def run(db: Session, apply: bool, delete_source: bool = False, revalidate: bool 
     for change in changes:
         by_reference[change.row.reference_id].append(change)
     deletions = [change.row.tag_id for change in changes if change.action == DELETE]
+    deletions_with_edges = tags_with_validation_edges(db, deletions)
+    to_revalidate = {change.row.reference_id for change in changes if change.row.tag_id in deletions_with_edges}
     result = {"tags": len(changes), "references": len(by_reference),
               "to_move": len(changes) - len(deletions), "to_delete": len(deletions),
               "dataset_entries": count_dataset_entries(db, deletions),
-              "moved": 0, "deleted": 0, "revalidation_failures": 0, "source_deleted": 0}
+              "references_to_revalidate": len(to_revalidate),
+              "moved": 0, "deleted": 0, "revalidated": 0, "revalidation_failures": 0, "source_deleted": 0}
 
     logger.info(f"{MOD} tag source {old_source_id} {OLD_SOURCE} -> {current_source_id} {CURRENT_SOURCE}: "
                 f"{result['tags']} tags on {result['references']} references, {result['to_move']} to move, "
-                f"{result['to_delete']} duplicates to delete")
+                f"{result['to_delete']} duplicates to delete ({len(deletions_with_edges)} with validation edges, "
+                f"{len(to_revalidate)} references to revalidate)")
     if result["dataset_entries"]:
         logger.warning(f"{result['dataset_entries']} ML dataset entries cite a duplicate to delete; "
                        f"deleting it sets their supporting_topic_entity_tag_id to NULL")
@@ -193,9 +216,10 @@ def run(db: Session, apply: bool, delete_source: bool = False, revalidate: bool 
                           f"{change.row.entity or ''}\t{int(change.row.negated)}\t{change.kept_tag_id or ''}\n")
             db.commit()
             out.flush()
-            if revalidate:
+            if reference_id in to_revalidate:
                 try:
                     revalidate_all_tags(curie_or_reference_id=str(reference_id), db=db)
+                    result["revalidated"] += 1
                 except Exception as e:  # one failure must not stop the rest
                     # the shared session's transaction is aborted: roll back or every later reference fails too
                     db.rollback()
@@ -204,8 +228,9 @@ def run(db: Session, apply: bool, delete_source: bool = False, revalidate: bool 
     if delete_source:
         result["source_deleted"] = int(delete_old_source(db, old_source_id))
     logger.info(f"SUMMARY: moved {result['moved']}, deleted {result['deleted']} tags on "
-                f"{result['references']} references, {result['revalidation_failures']} revalidation "
-                f"failures, source deleted: {bool(result['source_deleted'])}; log {path}")
+                f"{result['references']} references, revalidated {result['revalidated']} "
+                f"({result['revalidation_failures']} failures), source deleted: {bool(result['source_deleted'])}; "
+                f"log {path}")
     return result
 
 
@@ -214,8 +239,6 @@ def main():
     parser.add_argument("--apply", action="store_true", help="move and delete the tags; without it only report")
     parser.add_argument("--delete-source", action="store_true",
                         help="with --apply: then delete the old tag source, if no tag uses it")
-    parser.add_argument("--no-revalidate", action="store_true",
-                        help="skip revalidating the affected references")
     args = parser.parse_args()
 
     db = create_postgres_session(False)
@@ -223,7 +246,7 @@ def main():
         if args.apply:
             # creates the script's automation agent, so only when writing: a dry run changes nothing
             set_global_user_id(db, SCRIPT_NAME)
-        run(db, args.apply, delete_source=args.delete_source and args.apply, revalidate=not args.no_revalidate)
+        run(db, args.apply, delete_source=args.delete_source and args.apply)
     finally:
         db.close()
 

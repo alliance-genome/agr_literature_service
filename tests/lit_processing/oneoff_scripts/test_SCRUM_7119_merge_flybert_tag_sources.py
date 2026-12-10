@@ -20,7 +20,8 @@ GENE = "ATP:0000005"
 def setup(db):  # noqa
     """FB's old and current FlyBERT sources, an FB curator source, a WB extractor source with the
     old method, and two references. Reference 1: an old tag the current source also has (with a
-    curator validation edge), an old tag only the old source has, an old "no gene data" tag and a
+    curator validation edge), an old tag only the old source has (also with a curator validation edge),
+    an old "no gene data" tag and a
     current positive topic tag (not its duplicate: negated differs).
     Reference 2: two old tags that would be the same tag once moved, and a WB tag."""
     populate_test_mods()
@@ -67,9 +68,10 @@ def setup(db):  # noqa
         "twin_2": tag(refs[1], "old", "FB:FBgn0004644"),
         "wb": tag(refs[1], "wb", "WB:WBGene1"),
     }
-    db.execute(text("INSERT INTO topic_entity_tag_validation (validated_topic_entity_tag_id, "
-                    "validating_topic_entity_tag_id) VALUES (:a, :b)"),
-               {"a": tags["duplicate"], "b": tags["curator"]})
+    for validated in ("duplicate", "only_old"):
+        db.execute(text("INSERT INTO topic_entity_tag_validation (validated_topic_entity_tag_id, "
+                        "validating_topic_entity_tag_id) VALUES (:a, :b)"),
+                   {"a": tags[validated], "b": tags["curator"]})
     db.commit()
     return {"sources": sources, "tags": tags, "refs": refs}
 
@@ -113,11 +115,37 @@ def test_apply_moves_the_rest_and_deletes_duplicates(db, setup, tmp_path):  # no
     # other MODs and other sources untouched
     assert _source_of(db, tags["wb"]) == sources["wb"]
     assert _source_of(db, tags["curator"]) == sources["curator"]
-    assert sorted(c.kwargs["curie_or_reference_id"] for c in revalidate.call_args_list) == sorted(
-        str(r) for r in setup["refs"])
+    # only reference 1 lost a validation edge (with the deleted duplicate): only it is revalidated;
+    # reference 2's deleted twin had none, and a moved tag keeps its edges
+    assert [c.kwargs["curie_or_reference_id"] for c in revalidate.call_args_list] == [str(setup["refs"][0])]
+    assert (result["references_to_revalidate"], result["revalidated"]) == (1, 1)
+    assert db.execute(text("SELECT count(*) FROM topic_entity_tag_validation WHERE validated_topic_entity_tag_id"
+                           " = :t AND validating_topic_entity_tag_id = :c"),
+                      {"t": tags["only_old"], "c": tags["curator"]}).scalar() == 1
     log = (tmp_path / "SCRUM-7119_merged_tags_local.tsv").read_text().splitlines()
     assert sorted(line.split("\t")[0] for line in log) == ["delete", "delete", "move", "move", "move"]
     assert f"delete\tAGRKB:101000007119001\t{tags['duplicate']}\tFB:FBgn0000490\t0\t{tags['kept']}" in log
+
+
+def test_no_revalidation_when_no_deleted_tag_had_a_validation_edge(db, setup, tmp_path):  # noqa
+    db.execute(text("DELETE FROM topic_entity_tag_validation WHERE validated_topic_entity_tag_id = :t"),
+               {"t": setup["tags"]["duplicate"]})
+    db.commit()
+    result, revalidate = _run(db, tmp_path)
+    assert (result["deleted"], result["references_to_revalidate"]) == (2, 0)
+    revalidate.assert_not_called()
+
+
+def test_a_deleted_tag_that_validates_another_also_revalidates(db, setup, tmp_path):  # noqa
+    """Either end of an edge counts: here the deleted twin is the validating tag."""
+    db.execute(text("INSERT INTO topic_entity_tag_validation (validated_topic_entity_tag_id, "
+                    "validating_topic_entity_tag_id) VALUES (:a, :b)"),
+               {"a": setup["tags"]["twin_1"], "b": setup["tags"]["twin_2"]})
+    db.commit()
+    result, revalidate = _run(db, tmp_path)
+    assert result["references_to_revalidate"] == 2
+    assert sorted(c.kwargs["curie_or_reference_id"] for c in revalidate.call_args_list) == sorted(
+        str(r) for r in setup["refs"])
 
 
 def test_rerun_finds_nothing_and_the_source_can_go(db, setup, tmp_path):  # noqa
