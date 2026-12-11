@@ -106,6 +106,19 @@ class ReferencefileSchemaRelated(AuditedObjectModelSchema):
     profile_name: Optional[str] = None
     version: Optional[int] = None
     model_name: Optional[str] = None
+    # SCRUM-6856, set by show_all. can_download: whether the caller may download
+    # this file (the download_file rule); None when not computed.
+    can_download: Optional[bool] = None
+    # supplement / htp_supplement rows: converted, pending or not_converted;
+    # conversion_reason is a code (htp_supplement, not_final, unsupported_format,
+    # not_in_eligible_corpus, too_large_for_automatic) when not_converted.
+    conversion_status: Optional[str] = None
+    conversion_reason: Optional[str] = None
+    conversion_note: Optional[str] = None
+    # converted Markdown rows: what it was converted from (pdf, nxml, tei, xlsx, csv, ...)
+    source_format: Optional[str] = None
+    # figure rows: the referencefile_id of the figure's JSON metadata sidecar
+    metadata_referencefile_id: Optional[int] = None
 
 
 class ReferenceFileAllMainPDFIdsSchemaPost(BaseModel):
