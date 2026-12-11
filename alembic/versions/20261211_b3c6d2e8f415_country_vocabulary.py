@@ -16,10 +16,9 @@ controlled vocabulary (SCRUM-6260), as laboratory_person.lab_position did.
   (accents, case and punctuation ignored): ``USA`` and ``US`` become United
   States of America, ``Turkey`` and ``Turkiye`` Türkiye. England, Scotland,
   Wales and Northern Ireland become United Kingdom, the nation moved into
-  ``state`` when state is blank, as WormBase records its UK persons. One SGD
-  laboratory (AGRKB:104000000000408, Tata Institute, Bombay) had country USA
-  with state MH (Maharashtra): it becomes India. Fails closed: a value that
-  matches no term stops the migration and lists it.
+  ``state`` when state is blank, as WormBase records its UK persons. No
+  other value is changed. Fails closed: a value that matches no term stops
+  the migration and lists it.
 * Drops the String columns.
 
 The updates are plain SQL, so the version tables get no rows for them.
@@ -45,7 +44,6 @@ depends_on = None
 
 TABLES = ("person", "laboratory")
 COL = "country_vocab_term_abc_id"
-INDIA_LAB = "AGRKB:104000000000408"
 
 
 def _fk_name(tbl: str) -> str:
@@ -101,9 +99,6 @@ def _add_columns() -> None:
 def _map_values(conn, ids: dict) -> None:
     lookup = country_lookup(load_country_terms())
     nations = {fold(n) for n in UK_NATIONS}
-    conn.execute(sa.text(
-        "UPDATE laboratory SET country = 'India' WHERE curie = :c AND country = 'USA' AND state = 'MH'"),
-        {"c": INDIA_LAB})
     unmapped = []
     for tbl in TABLES:
         values = [r[0] for r in conn.execute(sa.text(

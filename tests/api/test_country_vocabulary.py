@@ -229,7 +229,7 @@ class TestMigration:
             lab_terms = {c: names[conn.execute(text(
                 "SELECT country_vocab_term_abc_id FROM laboratory WHERE id = :i"), {"i": i}).scalar()]
                 for c, i in labs.items()}
-            assert lab_terms == {"AGRKB:104000000000408": "India",
+            assert lab_terms == {"AGRKB:104000000000408": "United States of America",
                                  "AGRKB:104000000099999": "United States of America"}
             synonyms = conn.execute(text(
                 "SELECT count(*) FROM vocabulary_term_synonym_abc s JOIN vocabulary_term_abc t "
