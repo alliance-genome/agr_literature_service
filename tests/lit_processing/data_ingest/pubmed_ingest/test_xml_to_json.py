@@ -56,6 +56,10 @@ class TestXmlToJson:
             assert emails == by_rank
             # and the addresses are no longer part of the affiliations
             assert not [aff for a in json_obj["authors"] for aff in a.get("affiliations", []) if "@" in aff]
+        # SCRUM-7042: PubMed's MARC language code is stored as the language name
+        languages = {pmid: json.load(open(os.path.join(base_path, "pubmed_json", pmid + ".json"))).get("language")
+                     for pmid in ("28304499", "28308877", "10022914")}
+        assert languages == {"28304499": "German", "28308877": "German", "10022914": "English"}
         md5_filename = os.path.join(base_path, "pubmed_json", "md5sum")
         assert os.path.exists(md5_filename)
         for line in open(md5_filename):

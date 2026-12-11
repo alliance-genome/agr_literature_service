@@ -10,6 +10,7 @@ from agr_literature_service.lit_processing.data_ingest.dqm_ingest.utils.md5sum_u
 from agr_literature_service.lit_processing.data_ingest.utils.file_processing_utils import write_json
 from agr_literature_service.lit_processing.data_ingest.utils.date_utils import month_name_to_number_string
 from agr_literature_service.lit_processing.data_ingest.utils.date_utils import parse_date
+from agr_literature_service.lit_processing.utils.marc_language_codes import language_name
 from agr_literature_service.lit_processing.data_ingest.utils.author_email_utils import (
     assign_author_emails,
     strip_emails_from_affiliations,
@@ -580,8 +581,8 @@ def generate_json(pmids, previous_pmids, not_found_xml=None, base_dir=base_path)
 
             language_re_output = re.search("<Language>(.+?)</Language>", xml)
             if language_re_output is not None:
-                language = language_re_output.group(1)
-                data_dict['language'] = language
+                # PubMed gives a MARC code (lit); store the name (Lithuanian) (SCRUM-7042)
+                data_dict['language'] = language_name(language_re_output.group(1))
 
             # previously was only getting all abstract text together, but this was causing different types of abstracts to be concatenated
             # regex_abstract_output = re.findall("<AbstractText.*?>(.+?)</AbstractText>", xml, re.DOTALL)
