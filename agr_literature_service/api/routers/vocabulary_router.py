@@ -26,9 +26,10 @@ def list_all(user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
 @router.get('/{name}',
             status_code=200)
 def show(name: str,
+         include_synonyms: bool = False,
          user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
          db: Session = db_session) -> List[Dict[str, Any]]:
-    return vocabulary_crud.get_vocabulary(db, name)
+    return vocabulary_crud.get_vocabulary(db, name, include_synonyms=include_synonyms)
 
 
 @router.get('/{name}/autocomplete',
