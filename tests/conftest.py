@@ -1,7 +1,7 @@
 from datetime import datetime
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, text
 
 import agr_literature_service.api.resource_descriptor_cache as _rdc
 from agr_literature_service.api import user as _user
@@ -25,9 +25,13 @@ def _isolate_resource_descriptor_cache(monkeypatch):
 
 
 def _add_file_upload_first_state_transitions(mapper, connection, mod):
+    # a Core insert skips the curie -> ontologyterm id resolution of the ORM (SCRUM-6720)
+    term_ids = dict(connection.execute(
+        text("SELECT curie, id FROM ontologyterm WHERE curie = ANY(:curies)"),
+        {"curies": [FILE_UPLOAD_PROCESS, *FILE_UPLOAD_FIRST_STATES]}).fetchall())
     connection.execute(WorkflowTransitionModel.__table__.insert(), [
-        {"mod_id": mod.mod_id, "transition_from": FILE_UPLOAD_PROCESS, "transition_to": state,
-         "transition_type": "any", "date_created": datetime.utcnow()}
+        {"mod_id": mod.mod_id, "transition_from_id": term_ids[FILE_UPLOAD_PROCESS],
+         "transition_to_id": term_ids[state], "transition_type": "any", "date_created": datetime.utcnow()}
         for state in FILE_UPLOAD_FIRST_STATES])
 
 

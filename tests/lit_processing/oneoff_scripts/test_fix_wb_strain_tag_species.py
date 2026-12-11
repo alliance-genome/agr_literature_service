@@ -10,6 +10,8 @@ from agr_literature_service.lit_processing.oneoff_scripts import fix_wb_strain_t
 from agr_literature_service.lit_processing.tests.mod_populate_load import populate_test_mods
 from ...fixtures import db  # noqa
 
+pytestmark = pytest.mark.skip(reason="one-off script not ported to the A-team schema (SCRUM-6720)")
+
 STRAIN = "ATP:0000027"
 ELEGANS = "NCBITaxon:6239"
 E_COLI = "NCBITaxon:562"

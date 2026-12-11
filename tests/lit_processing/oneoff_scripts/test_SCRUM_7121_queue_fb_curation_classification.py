@@ -8,6 +8,7 @@ import pytest
 
 from agr_literature_service.api.models import ModModel, ReferenceModel, WorkflowTagModel, WorkflowTransitionModel
 from agr_literature_service.lit_processing.tests.mod_populate_load import populate_test_mods
+from ...ateam_fixture_schema import add_ontology_terms
 from ...fixtures import db  # noqa
 
 script = importlib.import_module(
@@ -23,6 +24,9 @@ def setup(db):  # noqa
     stuck (313 only), stale (313 + 312 + 298), queued (313 + 316), done (312 + 298), and a WB paper
     with 313 only."""
     populate_test_mods()
+    # workflow tags are ontologyterm ids (SCRUM-6720): the fixture seed has no curation classification terms
+    add_ontology_terms(db.connection(), [CC_NEEDED, CC_IN_PROGRESS, CC_COMPLETE, "ATP:0000315",
+                                         NGD_NEEDED, NGD_IN_PROGRESS, NGD_COMPLETE, NGD_FAILED])
     mod_ids = {abbreviation: db.query(ModModel.mod_id).filter(ModModel.abbreviation == abbreviation).scalar()
                for abbreviation in ("FB", "WB")}
     for transition_from, transition_to, actions, condition in (

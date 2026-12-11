@@ -43,7 +43,7 @@ DATA_NOVELTY_NOT_NEW = "ATP:0000335"
 # data_context is left to the server: create_tag fills in the owning MOD's
 # default (default_data_context_for_mod), so the deprecated ATP:0000325 that
 # this pipeline used to send is not repeated here (SCRUM-6815).
-ECO_AUTOMATIC_ASSERTION = "ECO_0006156"
+ECO_AUTOMATIC_ASSERTION = "ECO:0006156"  # was ECO_0006156, which is not a curie (SCRUM-6720)
 SOURCE_METHOD = "PDB association pipeline"
 SOURCE_DATA_PROVIDER = "PDB"
 SECONDARY_DATA_PROVIDER_ABBR = "AGR"

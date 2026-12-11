@@ -55,18 +55,19 @@ ADD = "add_subtask_needed"
 DELETE = "delete_stale_needed"
 
 # FB papers with the parent "needed" tag, the other parent statuses they have and whether they have
-# any sub-task tag
+# any sub-task tag (workflow tags are ontologyterm ids, SCRUM-6720)
 NEEDED_PAPERS = text("""
     SELECT w.id, w.reference_id, r.curie,
-           EXISTS (SELECT 1 FROM workflow_tag o
+           EXISTS (SELECT 1 FROM workflow_tag o JOIN ontologyterm ot ON ot.id = o.workflow_tag_term_id
                    WHERE o.reference_id = w.reference_id AND o.mod_id = w.mod_id
-                   AND o.workflow_tag_id = ANY(:other_statuses)),
-           EXISTS (SELECT 1 FROM workflow_tag c
+                   AND ot.curie = ANY(:other_statuses)),
+           EXISTS (SELECT 1 FROM workflow_tag c JOIN ontologyterm ct ON ct.id = c.workflow_tag_term_id
                    WHERE c.reference_id = w.reference_id AND c.mod_id = w.mod_id
-                   AND c.workflow_tag_id = ANY(:child_states))
+                   AND ct.curie = ANY(:child_states))
     FROM   workflow_tag w
     JOIN   reference r ON r.id = w.reference_id
-    WHERE  w.mod_id = :mod_id AND w.workflow_tag_id = :needed
+    JOIN   ontologyterm wt ON wt.id = w.workflow_tag_term_id
+    WHERE  w.mod_id = :mod_id AND wt.curie = :needed
     ORDER  BY w.reference_id
 """)
 

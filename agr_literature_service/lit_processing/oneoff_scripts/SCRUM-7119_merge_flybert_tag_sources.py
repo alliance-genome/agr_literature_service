@@ -61,15 +61,18 @@ MOVE = "move"
 DELETE = "delete"
 
 # every tag of the old source, with the current source's tag that is the same tag, if any
+# (topic and entity_type are ontologyterm ids, SCRUM-6720: compared as ids, reported as curies)
 OLD_TAGS = text("""
-    SELECT o.id, o.reference_id, r.curie, o.topic, o.entity_type, o.entity, o.negated,
+    SELECT o.id, o.reference_id, r.curie, topic.curie, entity_type.curie, o.entity, o.negated,
            (SELECT min(c.id) FROM topic_entity_tag c
             WHERE  c.tag_source_id = :current AND c.reference_id = o.reference_id
-            AND    c.topic = o.topic AND c.negated = o.negated
-            AND    coalesce(c.entity_type, '') = coalesce(o.entity_type, '')
+            AND    c.topic_id = o.topic_id AND c.negated = o.negated
+            AND    c.entity_type_id IS NOT DISTINCT FROM o.entity_type_id
             AND    coalesce(c.entity, '') = coalesce(o.entity, ''))
     FROM   topic_entity_tag o
     JOIN   reference r ON r.id = o.reference_id
+    JOIN   ontologyterm topic ON topic.id = o.topic_id
+    LEFT JOIN ontologyterm entity_type ON entity_type.id = o.entity_type_id
     WHERE  o.tag_source_id = :old
     ORDER  BY o.reference_id, o.id
 """)

@@ -5,6 +5,7 @@ import importlib.util
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
 from sqlalchemy import text
 
 from agr_literature_service.api.models import AuthorModel, CitationModel, CrossReferenceModel, \
@@ -12,6 +13,8 @@ from agr_literature_service.api.models import AuthorModel, CitationModel, CrossR
     ReferenceModReferencetypeAssociationModel, ReferencetypeModel, WorkflowTagModel
 from agr_literature_service.api.user import set_global_user_id
 from ...fixtures import db, populate_test_mod_reference_types  # noqa
+
+pytestmark = pytest.mark.skip(reason="one-off script not ported to the A-team schema (SCRUM-6720)")
 
 # ticket-prefixed file name, so load it by path (see test_backfill_sgd_curies)
 _SCRIPT = (

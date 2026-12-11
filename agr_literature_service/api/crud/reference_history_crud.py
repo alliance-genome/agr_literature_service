@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from agr_literature_service.api.crud.ateam_db_helpers import atp_to_name_subset
 from agr_literature_service.api.crud.reference_utils import get_reference
+from agr_literature_service.api.database.base import Base
 
 # (category, version table, WHERE clause on the version row ``v`` with :reference_id)
 HISTORY_SOURCES: Tuple[Tuple[str, str, str], ...] = (
@@ -68,6 +69,34 @@ def _iso(value: Any) -> Any:
     return value.isoformat() if isinstance(value, datetime) else value
 
 
+def _curie_columns(table: str) -> Dict[str, str]:
+    """{id column: curie attribute} of the table's ontology curies stored as ontologyterm ids
+    (register_curie_columns, SCRUM-6720), e.g. workflow_tag_term_id -> workflow_tag_id."""
+    for mapper in Base.registry.mappers:
+        if getattr(mapper, "local_table", None) is not None and mapper.local_table.name == table:
+            return {id_attr: curie_attr
+                    for curie_attr, id_attr in getattr(mapper.class_, "__curie_columns__", {}).items()}
+    return {}
+
+
+def _with_curies(db: Session, table: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Show ontology id columns as their curies, under the curie attribute's name, as the history
+    changesets do (CurieLabelPlugin): workflow_tag_id 'ATP:0000141', not workflow_tag_term_id 1234."""
+    columns = {id_column: curie for id_column, curie in _curie_columns(table).items()
+               if rows and id_column in rows[0]}
+    if not columns:
+        return rows
+    ids = sorted({row[id_column] for row in rows for id_column in columns if row[id_column] is not None})
+    curies = dict(db.execute(text("SELECT id, curie FROM ontologyterm WHERE id = ANY(:ids)"),
+                             {"ids": ids}).fetchall()) if ids else {}
+    for row in rows:
+        for id_column, curie in columns.items():
+            row[curie] = curies.get(row.pop(id_column))
+            if f"{id_column}_mod" in row:
+                row[f"{curie}_mod"] = row.pop(f"{id_column}_mod")
+    return rows
+
+
 def _version_rows(db: Session, table: str, where: str, reference_id: int) -> List[Dict[str, Any]]:
     """All version rows of ``table`` for the reference, oldest first, with the transaction's time and user."""
     sql = text(f"""
@@ -77,7 +106,8 @@ def _version_rows(db: Session, table: str, where: str, reference_id: int) -> Lis
         WHERE {where}
         ORDER BY v.id, v.transaction_id
     """)  # noqa: S608 - table and where come from HISTORY_SOURCES, not from the request
-    return [dict(row) for row in db.execute(sql, {"reference_id": reference_id}).mappings()]
+    rows = [dict(row) for row in db.execute(sql, {"reference_id": reference_id}).mappings()]
+    return _with_curies(db, table.removesuffix("_version"), rows)
 
 
 def _tracked_columns(row: Dict[str, Any]) -> List[str]:
@@ -295,8 +325,11 @@ def _live_rows(db: Session, reference_id: int) -> Dict[str, List[Dict[str, Any]]
         "mod_corpus_association": rows(
             f"SELECT id, mod_id, corpus, mod_corpus_sort_source, {audit} "
             "FROM mod_corpus_association WHERE reference_id = :reference_id"),
+        # SCRUM-6720: the workflow tag is stored as an ontologyterm id
         "workflow_tag": rows(
-            f"SELECT mod_id, workflow_tag_id, {audit} FROM workflow_tag WHERE reference_id = :reference_id"),
+            "SELECT w.mod_id, t.curie AS workflow_tag_id, w.date_created, w.date_updated, w.created_by_id, "
+            "w.updated_by_id FROM workflow_tag w JOIN ontologyterm t ON t.id = w.workflow_tag_term_id "
+            "WHERE w.reference_id = :reference_id"),
     }
 
 

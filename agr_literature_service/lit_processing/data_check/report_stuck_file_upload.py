@@ -70,7 +70,7 @@ def get_stuck_file_upload_papers_for_mod(db, mod_abbr: str, min_days: int = DEFA
          AND EXISTS (SELECT 1 FROM referencefile_mod rfm
                       WHERE rfm.referencefile_id = rf.id AND (rfm.mod_id IS NULL OR rfm.mod_id = m.id))
         WHERE m.abbreviation = :mod_abbr
-          AND wt.workflow_tag_id = :atp_id
+          AND wt.workflow_tag_term_id = (SELECT id FROM ontologyterm WHERE curie = :atp_id)
           AND COALESCE(wt.date_updated, wt.date_created) < :cutoff
         GROUP BY r.id, r.curie, wt.date_updated, wt.date_created
         ORDER BY since, r.curie

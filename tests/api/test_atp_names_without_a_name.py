@@ -4,8 +4,6 @@ On prod, GET /topic_entity_tag/get_curie_to_name_from_all_tets/ returned 500 bec
 ontologyterm row for ATP:0000325 came back with name NULL: the name lookup cached None, and the
 endpoint's Dict[str, str] response refused it.
 """
-from types import SimpleNamespace
-
 import pytest
 
 from agr_literature_service.api.crud import ateam_db_helpers as helpers
@@ -31,41 +29,27 @@ def atp_caches():
     helpers.set_globals(*saved)
 
 
-class FakeSession:
-    def __init__(self, rows):
-        self.rows = rows
-
-    def execute(self, *_args, **_kwargs):
-        return SimpleNamespace(fetchall=lambda: self.rows)
-
-    def close(self):
-        pass
-
-
-def _client(rows=None, terms=None):
-    session = FakeSession(rows or [])
-    db_methods = SimpleNamespace(_create_session=lambda: session)
-    return SimpleNamespace(_get_db_methods=lambda: db_methods,
-                           get_ontology_terms=lambda curies: terms or {})
+# ateam_merge reads ATP names from the shared database (_rows / _sql_atp_names), not the A-team client.
+def _rows_returning(rows):
+    return lambda *_args, **_kwargs: rows
 
 
 def test_the_sql_lookup_does_not_cache_a_missing_name(monkeypatch, atp_caches):
-    monkeypatch.setattr(helpers, "_get_client", lambda: _client(rows=[(NAMED, "gene"), (NAMELESS, None)]))
+    monkeypatch.setattr(helpers, "_rows", _rows_returning([(NAMED, "gene"), (NAMELESS, None)]))
     helpers._fetch_atp_names_for_curie_list([NAMED, NAMELESS])
     assert helpers.atp_to_name == {NAMED: "gene"}
     assert None not in helpers.name_to_atp
 
 
-def test_the_client_lookup_does_not_cache_a_missing_name(monkeypatch, atp_caches):
-    terms = {NAMED: SimpleNamespace(name="gene"), NAMELESS: SimpleNamespace(name=None)}
-    monkeypatch.setattr(helpers, "_get_client", lambda: _client(terms=terms))
+def test_the_term_lookup_does_not_cache_a_missing_name(monkeypatch, atp_caches):
+    monkeypatch.setattr(helpers, "_sql_atp_names", lambda curies: {NAMED: "gene", NAMELESS: None})
     helpers._fetch_atp_names([NAMED, NAMELESS])
     assert helpers.atp_to_name == {NAMED: "gene"}
     assert None not in helpers.name_to_atp
 
 
 def test_a_term_with_no_name_maps_to_its_curie(monkeypatch, atp_caches):
-    monkeypatch.setattr(helpers, "_get_client", lambda: _client(rows=[(NAMED, "gene"), (NAMELESS, None)]))
+    monkeypatch.setattr(helpers, "_rows", _rows_returning([(NAMED, "gene"), (NAMELESS, None)]))
     monkeypatch.setattr(helpers, "_ensure_atp_loaded", lambda: None)
     assert helpers.map_curies_to_names("atpterm", [NAMED, NAMELESS]) == {NAMED: "gene", NAMELESS: NAMELESS}
 
@@ -96,9 +80,8 @@ def test_the_tag_name_endpoint_returns_200_for_a_term_with_no_name(
     helpers.atp_to_name.clear()
     helpers.name_to_atp.clear()
     rows = [("ATP:0000122", "topic"), ("ATP:0000005", "gene"), (data_context, None)]
-    fake = _client(rows=rows)
-    fake.map_curies_to_names = lambda category, curies: {}
-    monkeypatch.setattr(helpers, "_get_client", lambda: fake)
+    monkeypatch.setattr(helpers, "_rows", _rows_returning(rows))
+    monkeypatch.setattr(helpers, "_sql_map_curies_to_names", lambda category, curies: {})
     monkeypatch.setattr(topic_entity_tag_crud, "get_map_entity_curies_to_names",
                         lambda db, entity_id_validation, curies_category, curies: {c: c for c in curies})
     with TestClient(app) as client:
