@@ -530,10 +530,23 @@ MARC_LANGUAGE_NAMES: Dict[str, str] = {
 }
 
 
+# Older spellings that MOD data brought in, and the MARC name for each (MARC lists Farsi and
+# Flemish as other names for Persian and Dutch). Serbo-Croat and Jugoslavian are left alone:
+# MARC splits them into Serbian, Croatian and others, so the right name depends on the paper.
+LEGACY_LANGUAGE_NAMES: Dict[str, str] = {
+    'belarussian': 'Belarusian',
+    'farsi': 'Persian',
+    'flemish': 'Dutch',
+}
+
+
 def language_name(value: Optional[str]) -> Optional[str]:
     """The language name for a MARC language code ("eng" -> "English", case and surrounding
-    spaces ignored). Anything else, such as a name a MOD sent ("English", "Russian and English")
-    or an empty value, is returned unchanged."""
-    if not value:
-        return value
-    return MARC_LANGUAGE_NAMES.get(value.strip().lower(), value)
+    spaces ignored) or for an older spelling in LEGACY_LANGUAGE_NAMES ("Farsi" -> "Persian").
+    An empty or blank value becomes None, so a paper without a language holds NULL, not ''.
+    Anything else, such as a name a MOD sent ("English", "Russian and English"), is returned
+    unchanged."""
+    if value is None or not value.strip():
+        return None
+    key = value.strip().lower()
+    return MARC_LANGUAGE_NAMES.get(key) or LEGACY_LANGUAGE_NAMES.get(key, value)

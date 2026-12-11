@@ -31,7 +31,12 @@ cast(Any, _spec.loader).exec_module(script)
     ("English", "English"),  # a name a MOD sent stays
     ("Russian and English", "Russian and English"),
     ("xx", "xx"),  # not a code
-    ("", ""),
+    ("Farsi", "Persian"),  # older spelling from MOD data
+    ("BELARUSSIAN", "Belarusian"),
+    ("Flemish", "Dutch"),
+    ("Serbo-Croat", "Serbo-Croat"),  # no single MARC name: left alone
+    ("", None),  # blank -> NULL
+    ("  ", None),
     (None, None),
 ])
 def test_language_name(value, expected):
@@ -47,17 +52,22 @@ def test_the_code_list_is_complete():
 def test_backfill_converts_codes_and_leaves_names(db):  # noqa
     values = {"AGRKB:101000700001": "eng", "AGRKB:101000700002": "lit", "AGRKB:101000700003": "English",
               "AGRKB:101000700004": "Russian and English", "AGRKB:101000700005": "", "AGRKB:101000700006": None,
-              "AGRKB:101000700007": "Ger"}
+              "AGRKB:101000700007": "Ger", "AGRKB:101000700008": "Farsi", "AGRKB:101000700009": "  ",
+              "AGRKB:101000700010": "Serbo-Croat"}
     for curie, language in values.items():
         db.add(ReferenceModel(curie=curie, category="research_article", language=language))
     db.commit()
 
-    assert script.count_codes(db) == {"eng": 1, "lit": 1, "ger": 1}
-    assert script.convert(db, batch_ids=2) == 3
+    assert script.count_codes(db) == {"eng": 1, "lit": 1, "ger": 1, "farsi": 1}
+    assert script.count_blank(db) == 2
+    assert script.convert(db, batch_ids=2) == 6
 
     rows = dict(db.execute(text("SELECT curie, language FROM reference WHERE curie LIKE 'AGRKB:1010007%'")).fetchall())
     assert rows == {"AGRKB:101000700001": "English", "AGRKB:101000700002": "Lithuanian",
                     "AGRKB:101000700003": "English", "AGRKB:101000700004": "Russian and English",
-                    "AGRKB:101000700005": "", "AGRKB:101000700006": None, "AGRKB:101000700007": "German"}
+                    "AGRKB:101000700005": None, "AGRKB:101000700006": None, "AGRKB:101000700007": "German",
+                    "AGRKB:101000700008": "Persian", "AGRKB:101000700009": None,
+                    "AGRKB:101000700010": "Serbo-Croat"}
     assert script.count_codes(db) == {}
+    assert script.count_blank(db) == 0
     assert script.convert(db) == 0
