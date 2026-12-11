@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException, status
+from sqlalchemy import text
 from starlette.testclient import TestClient
 
 from agr_literature_service.api.crud.reference_history_crud import get_reference_history
@@ -73,13 +74,33 @@ def test_timeline_records_who_did_what_oldest_first(db, paper):  # noqa
     by_curator = {(e["subject"], e["action"]): e for e in events if e["agent"]["name"] == "curator1"}
     corpus = by_curator[("WB corpus", "changed")]
     assert corpus["mod"] == "WB"
-    assert corpus["changes"] == [{"field": "corpus", "old": "needs review", "new": "in corpus"}]
+    assert corpus["changes"] == [{"field": "corpus", "old": "needs review", "old_known": True, "new": "in corpus"}]
     workflow = by_curator[("WB workflow", "changed")]
     assert workflow["changes"] == [{"field": "workflow_tag_id", "old": f"file needed ({FILE_NEEDED})",
-                                    "new": f"file uploaded ({FILE_UPLOADED})"}]
+                                    "old_known": True, "new": f"file uploaded ({FILE_UPLOADED})"}]
     title = by_curator[("reference", "changed")]
-    assert title["changes"] == [{"field": "title", "old": "Worms", "new": "Worms, revised"}]
+    assert title["changes"] == [{"field": "title", "old": "Worms", "old_known": True, "new": "Worms, revised"}]
     assert ("file table_s1.csv", "added") in by_curator and ("file table_s1.csv", "removed") in by_curator
+
+
+def test_old_value_is_unknown_when_the_insert_was_not_recorded(db, paper):  # noqa
+    """Rows loaded before versioning have an update as their first version: the old value is unknown,
+    not "needs review" (which is what a NULL corpus means)."""
+    fb = db.query(ModModel).filter_by(abbreviation="FB").one()
+    set_global_user_id(db, "some_pipeline")
+    mca = ModCorpusAssociationModel(reference_id=paper.reference_id, mod_id=fb.mod_id, corpus=True,
+                                    mod_corpus_sort_source="Dqm_files")
+    db.add(mca)
+    db.commit()
+    db.execute(text("DELETE FROM mod_corpus_association_version WHERE id = :id"), {"id": mca.mod_corpus_association_id})
+    db.commit()
+    set_global_user_id(db, "curator2")
+    mca.corpus = False
+    db.commit()
+
+    [event] = [e for e in _history(db, paper)["events"] if e["subject"] == "FB corpus"]
+    assert event["action"] == "changed"
+    assert event["changes"] == [{"field": "corpus", "old": None, "old_known": False, "new": "not in corpus"}]
 
 
 def test_bookkeeping_columns_are_not_events(db, paper):  # noqa

@@ -44,6 +44,10 @@ HISTORY_CATEGORIES = tuple(dict.fromkeys(category for category, _, _ in HISTORY_
 
 OPERATION_ACTIONS = {0: "added", 1: "changed", 2: "removed"}
 
+# The old value of a change whose row has no earlier version (loaded before versioning recorded its
+# insert): unknown, not None, which for corpus would read as "needs review".
+UNKNOWN = object()
+
 # Columns that are bookkeeping, not something a curator changed. file_size was filled in for every file by
 # the SCRUM-6867 backfill; citation_id, can_display_image and image_count are derived from other rows.
 IGNORED_COLUMNS = {
@@ -104,7 +108,7 @@ def _raw_events(category: str, table: str, rows: List[Dict[str, Any]]) -> List[D
             changes = [(column, None, row[column]) if action == "added" else (column, row[column], None)
                        for column in shown]
         else:
-            changes = [(column, before[column] if before else None, row[column])
+            changes = [(column, before[column] if before else UNKNOWN, row[column])
                        for column in columns if row[f"{column}_mod"]]
             if not changes:
                 continue
@@ -138,7 +142,7 @@ class _Names:
             for event in events:
                 if column in event["row"]:
                     found.add(event["row"][column])
-                    found.update(old for name, old, _ in event["changes"] if name == column)
+                    found.update(old for name, old, _ in event["changes"] if name == column and old is not UNKNOWN)
             return found
 
         self.mods = {mod_id: abbreviation for mod_id, abbreviation in
@@ -231,7 +235,8 @@ def _event_out(event: Dict[str, Any], names: _Names) -> Dict[str, Any]:
         "mod": mod,
         "subject": _subject(event, names, mod),
         "changes": [{"field": column,
-                     "old": None if event["action"] == "added" else names.value(column, old),
+                     "old": None if event["action"] == "added" or old is UNKNOWN else names.value(column, old),
+                     "old_known": old is not UNKNOWN,
                      "new": None if event["action"] == "removed" else names.value(column, new)}
                     for column, old, new in event["changes"]],
     }
