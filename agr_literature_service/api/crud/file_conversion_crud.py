@@ -28,7 +28,8 @@ from sqlalchemy.orm import Session
 
 from agr_cognito_py import MOD_ACCESS_ABBR, ModAccess
 from agr_literature_service.api.crud.reference_utils import get_reference
-from agr_literature_service.api.crud.referencefile_crud import PAGE_PROVENANCE_FILE_CLASS_FOR_MERGED
+from agr_literature_service.api.crud.referencefile_crud import PAGE_PROVENANCE_FILE_CLASS_FOR_MERGED, \
+    caller_can_download
 from agr_literature_service.api.crud.referencefile_utils import remove_from_s3_and_db
 from agr_literature_service.api.models import ReferenceModel, ReferencefileModel
 from agr_literature_service.api.utils.conversion_job_manager import (
@@ -1172,6 +1173,48 @@ def _dry_run_status(db: Session, reference: ReferenceModel, assessment: Dict[str
     )
 
 
+def _hide_unreadable_files(db: Session, curie_or_reference_id: str, payload: Dict[str, Any],
+                           mod_access: Any) -> Dict[str, Any]:
+    """Drop the per_file_progress entries, and the per-file errors in error_message, of files the
+    caller may not download (SCRUM-6856): _check_permission lets a caller in when any one file of
+    the paper is theirs, and the entries name and report on every file. Same rule as download_file
+    (``caller_can_download``)."""
+    if mod_access == ModAccess.ALL_ACCESS or not payload.get("per_file_progress"):
+        return payload
+    reference = get_reference(db=db, curie_or_reference_id=curie_or_reference_id, load_referencefiles=True)
+    if reference.copyright_license and reference.copyright_license.open_access:
+        return payload
+    files = list(reference.referencefiles or [])
+    by_id = {int(rf.referencefile_id): rf for rf in files}
+
+    def file_of(entry: Dict[str, Any]) -> Optional[ReferencefileModel]:
+        for key in ("source", "converted"):
+            info = entry.get(key) or {}
+            if info.get("referencefile_id") is not None and int(info["referencefile_id"]) in by_id:
+                return by_id[int(info["referencefile_id"])]
+            # a pending entry may name its file without an id
+            for rf in files:
+                if info and rf.display_name == info.get("display_name") and rf.file_class == info.get("file_class"):
+                    return rf
+        return None
+
+    shown, hidden_names = [], set()
+    for entry in payload["per_file_progress"]:
+        ref_file = file_of(entry)
+        if ref_file is None or caller_can_download(ref_file, mod_access, open_access=False):
+            shown.append(entry)
+        else:
+            hidden_names.add((entry.get("source") or entry.get("converted") or {}).get("display_name"))
+    if hidden_names:
+        payload["per_file_progress"] = shown
+        if payload.get("error_message"):
+            # _job_error_detail joins "{source display_name}: {error}" per failed file
+            parts = [part for part in payload["error_message"].split("; ")
+                     if not any(part.startswith(f"{name}: ") for name in hidden_names if name)]
+            payload["error_message"] = "; ".join(parts) or None
+    return payload
+
+
 def handle_conversion_request(db: Session, curie_or_reference_id: str, wait: bool,
                               mod_access: ModAccess,
                               user_id: str,
@@ -1180,6 +1223,22 @@ def handle_conversion_request(db: Session, curie_or_reference_id: str, wait: boo
                               dry_run: bool = False,
                               overwrite_pdf_md: bool = False
                               ) -> Tuple[int, Dict[str, Any]]:
+    """``_handle_conversion_request``, with only the files the caller may download in its
+    per-file progress (SCRUM-6856)."""
+    status_code, payload = _handle_conversion_request(
+        db, curie_or_reference_id, wait, mod_access, user_id, overwrite_tei_md=overwrite_tei_md,
+        retry=retry, dry_run=dry_run, overwrite_pdf_md=overwrite_pdf_md)
+    return status_code, _hide_unreadable_files(db, curie_or_reference_id, payload, mod_access)
+
+
+def _handle_conversion_request(db: Session, curie_or_reference_id: str, wait: bool,
+                               mod_access: ModAccess,
+                               user_id: str,
+                               overwrite_tei_md: bool = False,
+                               retry: bool = False,
+                               dry_run: bool = False,
+                               overwrite_pdf_md: bool = False
+                               ) -> Tuple[int, Dict[str, Any]]:
     """
     Orchestrator for
     ``GET /reference/referencefile/conversion_request/{curie_or_reference_id}``.

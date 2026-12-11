@@ -239,7 +239,7 @@ def show(referencefile_id: int,
 def show_all(curie_or_reference_id: str,
              user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
              db: Session = db_session):
-    return referencefile_crud.show_all(db, curie_or_reference_id)
+    return referencefile_crud.show_all(db, curie_or_reference_id, visibility_mod_access(user) if user else [])
 
 
 @router.get('/conversion_request/{curie_or_reference_id}',
