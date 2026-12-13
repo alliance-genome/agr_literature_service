@@ -8,6 +8,7 @@ import warnings
 from os import environ, makedirs, path
 from dotenv import load_dotenv
 from collections import defaultdict
+from agr_literature_service.lit_processing.utils.marc_language_codes import language_name
 
 from agr_literature_service.lit_processing.data_ingest.utils.author_person_status_updates import \
     apply_author_reload_statuses, discard_author_reload_marks
@@ -718,6 +719,9 @@ def update_db_entries(mod_to_mod_id, dqm_entries, report_fh, processing_flag):  
                     db_value = None
                     if field_camel in dqm_entry:
                         dqm_value = dqm_entry[field_camel]
+                        if field_camel == 'language':
+                            # a MOD may send a MARC code; ABC stores the name (SCRUM-7042)
+                            dqm_value = language_name(dqm_value)
                     if field_snake in db_entry:
                         db_value = db_entry[field_snake]
                     if field_camel in ['datePublishedStart', 'datePublishedEnd']:

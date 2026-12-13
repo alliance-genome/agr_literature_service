@@ -18,6 +18,7 @@ from agr_literature_service.api.crud.utils.corpus_entry_tags import CORPUS_ENTRY
 from agr_literature_service.api.crud.reference_crud import get_citation_from_args
 from agr_literature_service.global_utils import get_next_reference_curie
 from agr_literature_service.lit_processing.data_ingest.utils.date_utils import parse_date
+from agr_literature_service.lit_processing.utils.marc_language_codes import language_name
 from agr_literature_service.api.crud.utils.patterns_check import check_pattern
 
 logging.basicConfig(format='%(message)s')
@@ -390,7 +391,7 @@ def insert_reference(db_session, primaryId, journal_to_resource_id, entry):
                    "category": entry.get('allianceCategory', 'Other').replace(' ', '_'),
                    "plain_language_abstract": entry.get('plainLanguageAbstract', ''),
                    "pubmed_abstract_languages": entry.get('pubmedAbstractLanguages', []),
-                   "language": entry.get('language', ''),
+                   "language": language_name(entry.get('language', '')),
                    "date_published": entry.get('datePublished', ''),
                    "date_published_start": date_published_start,
                    "date_published_end": date_published_end,

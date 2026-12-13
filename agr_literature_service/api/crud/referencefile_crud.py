@@ -257,6 +257,28 @@ for _src_cls, _page_map_cls in PAGE_PROVENANCE_FILE_CLASSES.items():
     _SOURCE_FILE_CLASSES_FOR_CONVERTED[_page_map_cls] = {_src_cls}
 
 
+def caller_can_download(referencefile: ReferencefileModel, mod_access, open_access: Optional[bool] = None) -> bool:
+    """Whether a caller with ``mod_access`` may download ``referencefile``: the rule of
+    ``download_file``, also behind show_all's ``can_download`` and the conversion progress
+    filter (SCRUM-6856). Anyone may download a file of an open-access reference; otherwise
+    the caller needs ALL_ACCESS, or the file must belong to no MOD or to the caller's MOD.
+    ``mod_access`` is an empty list for an unauthenticated caller. ``open_access`` may be
+    passed when the caller already knows it, to save the lookup per file."""
+    if open_access is None:
+        license_ = referencefile.reference.copyright_license if referencefile.reference else None
+        open_access = bool(license_ and license_.open_access)
+    if open_access:
+        return True
+    if mod_access == ModAccess.ALL_ACCESS:
+        return True
+    if mod_access == ModAccess.NO_ACCESS:
+        return False
+    caller_mod = MOD_ACCESS_ABBR.get(mod_access) if isinstance(mod_access, ModAccess) else None
+    return any(ref_file_mod.mod is None
+               or (caller_mod is not None and ref_file_mod.mod.abbreviation == caller_mod)
+               for ref_file_mod in referencefile.referencefile_mods)
+
+
 def _source_dict(rf: ReferencefileModel) -> dict:
     return {
         "referencefile_id": int(rf.referencefile_id),
@@ -375,15 +397,94 @@ def get_referencefiles_by_md5(db: Session, md5sum: str) -> List[dict]:
     return results
 
 
-def show_all(db: Session, curie_or_reference_id: str) -> List[ReferencefileSchemaRelated]:
+# Supplement conversion status in show_all (SCRUM-6856). conversion_reason is a stable code a
+# client can act on; conversion_note says the same for a person.
+SUPPLEMENT_FILE_CLASSES = ("supplement", "htp_supplement")
+_SUPPLEMENT_NOT_CONVERTED_NOTES = {
+    "htp_supplement": "Large data file (htp_supplement): supplements of this class are not converted.",
+    "not_final": "Not a final file: only final supplements are converted.",
+    "unsupported_format": "Files of this type are not converted.",
+    "not_in_eligible_corpus": "Supplements are converted automatically only for papers in the {mods} corpus; "
+                              "a conversion request (conversion_request) converts it.",
+    "too_large_for_automatic": "Over {mb} MB: the automatic conversion skips supplement PDFs this large; "
+                               "a conversion request (conversion_request) converts it.",
+}
+_SUPPLEMENT_PENDING_NOTE = ("Not converted yet: it is waiting for the automatic conversion, or that failed; "
+                            "conversion_request reports the error.")
+
+
+def _supplement_conversion_status(ref_file: ReferencefileModel, converted_source_ids: Set[int],
+                                  eligible_corpus: bool) -> Dict[str, Optional[str]]:
+    """conversion_status (converted / pending / not_converted), conversion_reason and
+    conversion_note of a supplement row, following what the conversion pipeline does
+    (pdf2md_utils: which files it selects and when it skips them)."""
+    from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import (
+        ELIGIBLE_SUPPLEMENT_MODS, OFFICE_SUPPLEMENT_FORMATS, SUPPLEMENT_PDF_MAX_BYTES)
+    if int(ref_file.referencefile_id) in converted_source_ids:
+        return {"conversion_status": "converted", "conversion_reason": None, "conversion_note": None}
+    extension = (ref_file.file_extension or "").lower()
+    convertible = ["pdf", *OFFICE_SUPPLEMENT_FORMATS]
+    if ref_file.file_class == "htp_supplement":
+        reason = "htp_supplement"
+    elif ref_file.file_publication_status != "final":
+        reason = "not_final"
+    elif extension not in convertible:
+        reason = "unsupported_format"
+    elif not eligible_corpus:
+        reason = "not_in_eligible_corpus"
+    elif extension == "pdf" and (ref_file.file_size or 0) > SUPPLEMENT_PDF_MAX_BYTES:
+        reason = "too_large_for_automatic"
+    else:
+        return {"conversion_status": "pending", "conversion_reason": None,
+                "conversion_note": _SUPPLEMENT_PENDING_NOTE}
+    note = _SUPPLEMENT_NOT_CONVERTED_NOTES[reason].format(
+        mods=", ".join(sorted(ELIGIBLE_SUPPLEMENT_MODS)), mb=SUPPLEMENT_PDF_MAX_BYTES // (1024 * 1024))
+    if reason == "unsupported_format":
+        note = f"{extension or 'Extensionless'} files are not converted (converted: {', '.join(convertible)})."
+    return {"conversion_status": "not_converted", "conversion_reason": reason, "conversion_note": note}
+
+
+def _source_format(ref_file: ReferencefileModel) -> Optional[str]:
+    """What a converted Markdown row was made from (SCRUM-6856), by its display-name suffix:
+    pdf (PDFX: _merged / _grobid / _docling / _marker), nxml, tei, or the Office/text
+    extension (xlsx, docx, csv, ...). None for any other row."""
+    if not (ref_file.file_class or "").startswith("converted_") or ref_file.file_extension != "md":
+        return None
+    display_name = ref_file.display_name or ""
+    for suffix, extension in _OFFICE_CONVERTED_SUFFIXES.items():
+        if display_name.endswith(suffix):
+            return extension
+    for suffix in _CONVERTED_DISPLAY_NAME_SUFFIXES:
+        if display_name.endswith(suffix):
+            return {"_nxml": "nxml", "_tei": "tei"}.get(suffix, "pdf")
+    return None
+
+
+# figure class -> the class of its JSON metadata sidecar (same display_name)
+_FIGURE_METADATA_CLASS_FOR_FIGURE = {
+    "converted_main_figure": "converted_main_figure_metadata",
+    "converted_supplement_figure": "converted_supplement_figure_metadata",
+}
+
+
+def show_all(db: Session, curie_or_reference_id: str, mod_access=None) -> List[ReferencefileSchemaRelated]:
     """Return metadata for EVERY referencefile associated with the reference,
     including `embedding` parquet rows (each annotated with its embedding_file
     catalog fields + source lineage). It is a flat metadata list, so any
     per-file-class / profile / version narrowing is done downstream on the
-    result rather than via endpoint params."""
+    result rather than via endpoint params.
+
+    SCRUM-6856 adds to each row:
+    - can_download: whether the caller (``mod_access``) may download it, by the
+      download_file rule; None when no ``mod_access`` is given.
+    - conversion_status / conversion_reason / conversion_note on supplement and
+      htp_supplement rows: converted, pending, or not_converted and why.
+    - source_format on converted Markdown rows (pdf, nxml, tei, xlsx, csv, ...).
+    - metadata_referencefile_id on figure rows: their JSON metadata sidecar."""
     logger.info("Show all referencefiles")
     reference = get_reference(db=db, curie_or_reference_id=curie_or_reference_id, load_referencefiles=True)
     all_files = list(reference.referencefiles or [])
+    open_access = bool(reference.copyright_license and reference.copyright_license.open_access)
 
     # Map embedding parquet referencefile_id -> its embedding_file row, so we
     # can both filter and enrich embedding entries without per-row queries.
@@ -400,25 +501,49 @@ def show_all(db: Session, curie_or_reference_id: str) -> List[ReferencefileSchem
                 source_by_parquet[int(emb_row.parquet_referencefile_id)] = rf_by_id.get(
                     int(emb_row.source_referencefile_id))
 
+    # Only derived files (embeddings + converted markdown) have an upward
+    # source; skip the lookup for originals/figures (the majority of rows)
+    # so they don't pay the all_files scan. The scan that remains runs only
+    # for the handful of converted_merged_* rows per reference.
+    source_by_id = {
+        int(rf.referencefile_id): _find_source_for_derived(rf, all_files, source_by_parquet)
+        for rf in all_files
+        if rf.file_class == "embedding" or rf.file_class in _SOURCE_FILE_CLASSES_FOR_CONVERTED
+    }
+    converted_source_ids = {
+        int(source["referencefile_id"])
+        for rf in all_files if rf.file_class == "converted_merged_supplement"
+        for source in [source_by_id.get(int(rf.referencefile_id))] if source is not None
+    }
+    metadata_id_by_figure = {
+        (rf.file_class, rf.display_name): int(rf.referencefile_id)
+        for rf in all_files if rf.file_class in _FIGURE_METADATA_CLASS_FOR_FIGURE.values()
+    }
+    eligible_corpus = None
+    if any(rf.file_class in SUPPLEMENT_FILE_CLASSES for rf in all_files):
+        from agr_literature_service.lit_processing.pdf2md.pdf2md_utils import is_eligible_for_supplement_conversion
+        eligible_corpus = is_eligible_for_supplement_conversion(db, reference.reference_id)
+
     reference_files = []
     for ref_file in all_files:
         is_embedding = ref_file.file_class == "embedding"
         emb_row = emb_by_parquet.get(int(ref_file.referencefile_id)) if is_embedding else None
         ref_file_dict = jsonable_encoder(ref_file)
         set_referencefile_mods(referencefile_obj=ref_file, referencefile_dict=ref_file_dict)
-        # Only derived files (embeddings + converted markdown) have an upward
-        # source; skip the lookup for originals/figures (the majority of rows)
-        # so they don't pay the all_files scan. The scan that remains runs only
-        # for the handful of converted_merged_* rows per reference.
-        is_derived = is_embedding or ref_file.file_class in _SOURCE_FILE_CLASSES_FOR_CONVERTED
-        ref_file_dict["source"] = (
-            _find_source_for_derived(ref_file, all_files, source_by_parquet)
-            if is_derived else None
-        )
+        ref_file_dict["source"] = source_by_id.get(int(ref_file.referencefile_id))
         if is_embedding and emb_row is not None:
             ref_file_dict["profile_name"] = emb_row.profile_name
             ref_file_dict["version"] = emb_row.version
             ref_file_dict["model_name"] = emb_row.model_name
+        if mod_access is not None:
+            ref_file_dict["can_download"] = caller_can_download(ref_file, mod_access, open_access)
+        if ref_file.file_class in SUPPLEMENT_FILE_CLASSES:
+            ref_file_dict.update(_supplement_conversion_status(ref_file, converted_source_ids, bool(eligible_corpus)))
+        ref_file_dict["source_format"] = _source_format(ref_file)
+        metadata_class = _FIGURE_METADATA_CLASS_FOR_FIGURE.get(ref_file.file_class)
+        if metadata_class:
+            ref_file_dict["metadata_referencefile_id"] = metadata_id_by_figure.get(
+                (metadata_class, ref_file.display_name))
         reference_files.append(ref_file_dict)
     return reference_files
 
@@ -1035,18 +1160,7 @@ def download_file(db: Session, referencefile_id: int, mod_access: ModAccess,  # 
                   use_in_api: bool = True):  # pragma: no cover
     referencefile = read_referencefile_db_obj(db, referencefile_id)
 
-    user_permission = False
-    if referencefile.reference.copyright_license:
-        user_permission = referencefile.reference.copyright_license.open_access
-
-    if user_permission is False:
-        if mod_access != ModAccess.NO_ACCESS:
-            if mod_access == ModAccess.ALL_ACCESS or any(
-                    ref_file_mod.mod.abbreviation == MOD_ACCESS_ABBR[mod_access] if ref_file_mod.mod is not None else
-                    True for ref_file_mod in referencefile.referencefile_mods):
-                user_permission = True
-
-    if user_permission is True:
+    if caller_can_download(referencefile, mod_access):
         md5sum = referencefile.md5sum
         display_name = referencefile.display_name + "." + referencefile.file_extension
         folder = get_s3_folder_from_md5sum(md5sum)
