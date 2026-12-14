@@ -4,17 +4,21 @@ first_pass_curation.py
 Workflow-transition action for the FlyBase "first pass curation" workflow (SCRUM-5478).
 
 `set_first_pass_curation_tbd` seeds the "first pass curation TBD" (ATP:0000371) workflow
-tag for a reference+MOD once all three prerequisite processes are complete:
+tag for a reference+MOD once both prerequisite processes are complete:
   - entity extraction complete            (ATP:0000174)
   - reference / topic classification complete (ATP:0000169)
-  - curation classification complete      (ATP:0000312)
 
-Each of those three prerequisite processes reaches its "complete" state via the subtask
-roll-up in ``sub_task_complete`` (subtask_process.py), which sets the main tag directly
-rather than via a transition. So this check is invoked from that roll-up point (not as a
-transition action) whenever ANY of the three prerequisites rolls up to complete -- it is
-order-independent, so whichever process finishes last triggers the seeding. It re-checks
-all three prerequisites and, when all are present, inserts the TBD tag.
+"curation classification complete" (ATP:0000312) was a third prerequisite until SCRUM-7125.
+FlyBase's only curation classification sub-task, genetic data classification, now sits under
+reference classification, so "reference classification complete" already waits for it, and FB
+papers no longer get a curation classification tag at all.
+
+Each prerequisite process reaches its "complete" state via the subtask roll-up in
+``sub_task_complete`` (subtask_process.py), which sets the main tag directly rather than via a
+transition. So this check is invoked from that roll-up point (not as a transition action)
+whenever EITHER prerequisite rolls up to complete -- it is order-independent, so whichever
+process finishes last triggers the seeding. It re-checks both prerequisites and, when both are
+present, inserts the TBD tag.
 
 ATP ids are resolved from the A-Team ontology by name via ``get_atp_id_by_name`` with the
 hardcoded ids kept only as fallbacks, matching the rest of workflow_tag_crud.py. The
@@ -28,12 +32,11 @@ from agr_literature_service.api.models import WorkflowTagModel
 
 FIRST_PASS_CURATION_MOD = "FB"
 
-# The three "complete" states that together gate first pass curation TBD.
-# name -> fallback ATP id (resolved by name at call time).
+# The "complete" states that together gate first pass curation TBD (curation classification
+# complete was dropped in SCRUM-7125). name -> fallback ATP id (resolved by name at call time).
 REQUIRED_COMPLETE_NAME_TO_FALLBACK = {
     'entity extraction complete': 'ATP:0000174',
     'reference classification complete': 'ATP:0000169',
-    'curation classification complete': 'ATP:0000312',
 }
 
 # Every tag in the first pass curation process (parent + the five status states). Used by
@@ -49,21 +52,19 @@ FIRST_PASS_CURATION_NAME_TO_FALLBACK = {
 FIRST_PASS_CURATION_TBD_NAME = 'first pass curation TBD'
 FIRST_PASS_CURATION_TBD_FALLBACK = 'ATP:0000371'
 
-# The sub_task_complete checktypes for the three prerequisite processes. The roll-up
-# invokes the TBD check when any of these completes, so the trigger is order-independent.
-# "email extraction" is intentionally excluded -- it is not a first pass curation
-# prerequisite.
+# The sub_task_complete checktypes for the prerequisite processes. The roll-up invokes the
+# TBD check when any of these completes, so the trigger is order-independent. "email
+# extraction" is intentionally excluded -- it is not a first pass curation prerequisite.
 FIRST_PASS_CURATION_PREREQUISITE_CHECKTYPES = frozenset({
     'entity extraction',
     'reference classification',
-    'curation classification',
 })
 
 
 def set_first_pass_curation_tbd(db, current_workflow_tag_db_obj, args):
     """
-    Seed "first pass curation TBD" (ATP:0000371) once all three prerequisite
-    processes are complete for the reference+MOD.
+    Seed "first pass curation TBD" (ATP:0000371) once both prerequisite processes
+    (entity extraction, reference classification) are complete for the reference+MOD.
 
     Idempotent: does nothing if the reference+MOD already has any workflow tag in the
     first pass curation process (ATP:0000329 subtree).
