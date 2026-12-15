@@ -13,7 +13,8 @@ from agr_literature_service.lit_processing.utils.db_read_utils import (
     retrieve_all_pmids, get_mod_papers, get_pmids_with_obsolete_mod_curie
 )
 from agr_literature_service.lit_processing.utils.report_utils import send_report
-from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references
+from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references, \
+    raise_failed_inserts, without_failed_inserts
 from agr_literature_service.lit_processing.utils.s3_utils import upload_xml_file_to_s3
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.pubmed_search_new_references \
     import add_md5sum_to_database
@@ -60,7 +61,8 @@ MOD_NAME_MAP = {
 }
 
 
-def load_mod_gaf_papers(force: bool = False, hours: int = 24) -> str:  # pragma: no cover
+def load_mod_gaf_papers(force: bool = False, hours: int = 24,  # pragma: no cover
+                        failed_inserts: Optional[List] = None) -> str:
     """
     Main function to load MOD GAF papers.
     - For HUMAN: Load new papers and associate with AGR MOD
@@ -69,6 +71,7 @@ def load_mod_gaf_papers(force: bool = False, hours: int = 24) -> str:  # pragma:
     Args:
         force: If True, process all files regardless of uploadDate
         hours: Number of hours to check for recent uploads (default 24)
+        failed_inserts: list that gets the papers that could not be added (see post_references)
 
     Returns:
         str: Combined message for the Slack report
@@ -134,12 +137,12 @@ def load_mod_gaf_papers(force: bool = False, hours: int = 24) -> str:  # pragma:
         logger.info(f"\nProcessing {data_sub_type} GAF file...")
 
         if data_sub_type == "HUMAN":
-            file_message = process_human_gaf(db_session, s3_url, all_pmids_db)
+            file_message = process_human_gaf(db_session, s3_url, all_pmids_db, failed_inserts)
         else:
             mod_abbr = MOD_NAME_MAP.get(data_sub_type)
             if mod_abbr:
                 file_message = process_mod_gaf(db_session, data_sub_type, mod_abbr,
-                                               s3_url, all_pmids_db)
+                                               s3_url, all_pmids_db, failed_inserts)
             else:
                 logger.warning(f"Unknown MOD type: {data_sub_type}")
                 file_message = f"<p><b>{data_sub_type}</b>: Unknown MOD type, skipped</p>"
@@ -196,7 +199,8 @@ def parse_upload_date(date_str: str) -> Optional[datetime]:
             return None
 
 
-def process_human_gaf(db_session, s3_url: str, all_pmids_db: Set[str]) -> str:  # pragma: no cover
+def process_human_gaf(db_session, s3_url: str, all_pmids_db: Set[str],  # pragma: no cover
+                      failed_inserts: Optional[List] = None) -> str:
     """
     Process HUMAN GAF file: load new papers and associate with AGR MOD.
 
@@ -204,6 +208,7 @@ def process_human_gaf(db_session, s3_url: str, all_pmids_db: Set[str]) -> str:  
         db_session: Database session
         s3_url: URL to download the GAF file
         all_pmids_db: Set of all PMIDs currently in database
+        failed_inserts: list that gets the papers that could not be added (see post_references)
 
     Returns:
         HTML formatted message for the report
@@ -246,10 +251,10 @@ def process_human_gaf(db_session, s3_url: str, all_pmids_db: Set[str]) -> str:  
         sanitize_pubmed_json_list(new_pmids, [inject_object])
 
         json_filepath = base_path + 'sanitized_reference_json/REFERENCE_PUBMED_PMID.json'
-        post_references(json_filepath)
+        post_references(json_filepath, failed_inserts=failed_inserts)
 
         # Track successfully loaded PMIDs and upload XML to S3
-        for pmid in new_pmids:
+        for pmid in without_failed_inserts(new_pmids, failed_inserts or []):
             if path.exists(xml_path + pmid + ".xml"):
                 pmids_loaded.add(pmid)
                 if environ.get('ENV_STATE') and environ['ENV_STATE'] == 'prod':
@@ -289,13 +294,15 @@ def process_human_gaf(db_session, s3_url: str, all_pmids_db: Set[str]) -> str:  
     return message
 
 
-def load_sgd_new_papers(db_session, pmids_not_in_db: Set[str]) -> Set[str]:  # pragma: no cover
+def load_sgd_new_papers(db_session, pmids_not_in_db: Set[str],  # pragma: no cover
+                        failed_inserts: Optional[List] = None) -> Set[str]:
     """
     Load new papers from PubMed for SGD GAF PMIDs not in database.
 
     Args:
         db_session: Database session
         pmids_not_in_db: Set of PMIDs not in database
+        failed_inserts: list that gets the papers that could not be added (see post_references)
 
     Returns:
         Set of PMIDs that were successfully loaded
@@ -315,10 +322,10 @@ def load_sgd_new_papers(db_session, pmids_not_in_db: Set[str]) -> Set[str]:  # p
     sanitize_pubmed_json_list(pmids_not_in_db, [inject_object])
 
     json_filepath = base_path + 'sanitized_reference_json/REFERENCE_PUBMED_PMID.json'
-    post_references(json_filepath)
+    post_references(json_filepath, failed_inserts=failed_inserts)
 
     # Track successfully loaded PMIDs and upload XML to S3
-    for pmid in pmids_not_in_db:
+    for pmid in without_failed_inserts(pmids_not_in_db, failed_inserts or []):
         if path.exists(xml_path + pmid + ".xml"):
             pmids_loaded.add(pmid)
             if environ.get('ENV_STATE') and environ['ENV_STATE'] == 'prod':
@@ -476,7 +483,8 @@ def build_mod_gaf_report_message(mod_abbr: str, data_sub_type: str,  # pragma: n
 
 
 def process_mod_gaf(db_session, data_sub_type: str, mod_abbr: str,  # pragma: no cover
-                    s3_url: str, all_pmids_db: Set[str]) -> str:
+                    s3_url: str, all_pmids_db: Set[str],
+                    failed_inserts: Optional[List] = None) -> str:
     """
     Process MOD GAF file and report corpus status.
 
@@ -489,6 +497,7 @@ def process_mod_gaf(db_session, data_sub_type: str, mod_abbr: str,  # pragma: no
         mod_abbr: The MOD abbreviation in the database
         s3_url: URL to download the GAF file
         all_pmids_db: Set of all PMIDs currently in database
+        failed_inserts: list that gets the papers that could not be added (see post_references)
 
     Returns:
         HTML formatted message for the report
@@ -562,7 +571,7 @@ def process_mod_gaf(db_session, data_sub_type: str, mod_abbr: str,  # pragma: no
         pmids_to_load = pmids_not_in_db - obsolete_pmids
         pmids_loaded: Set[str] = set()
         if pmids_to_load:
-            pmids_loaded = load_sgd_new_papers(db_session, pmids_to_load)
+            pmids_loaded = load_sgd_new_papers(db_session, pmids_to_load, failed_inserts)
             pmids_not_loaded = pmids_to_load - pmids_loaded
         # Obsolete PMIDs are also not loaded
         pmids_not_loaded = pmids_not_loaded | obsolete_pmids
@@ -784,7 +793,8 @@ if __name__ == "__main__":  # pragma: no cover
     )
     args = parser.parse_args()
 
-    message = load_mod_gaf_papers(force=args.force, hours=args.hours)
+    failed_inserts: List = []
+    message = load_mod_gaf_papers(force=args.force, hours=args.hours, failed_inserts=failed_inserts)
 
     if not message:
         logger.info("No report to send (no GAF files updated).")
@@ -793,3 +803,4 @@ if __name__ == "__main__":  # pragma: no cover
     else:
         logger.info("Slack report disabled. Message content:")
         logger.info(message)
+    raise_failed_inserts(failed_inserts)

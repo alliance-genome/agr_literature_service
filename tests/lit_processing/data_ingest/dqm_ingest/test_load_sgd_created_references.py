@@ -181,7 +181,7 @@ def test_dry_run_changes_nothing(db):  # noqa
 def test_new_pmids_are_loaded_then_given_sgds_id(db):  # noqa
     sgd = _setup(db)
 
-    def fake_load(session, pmids):
+    def fake_load(session, pmids, failed_inserts):
         # stands in for the PubMed load: the paper now exists in ABC
         _paper(session, 9, pmid="PMID:888")
         return {"PMID:888"}
