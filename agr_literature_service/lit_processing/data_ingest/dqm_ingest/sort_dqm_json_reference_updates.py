@@ -33,7 +33,8 @@ from agr_literature_service.lit_processing.data_ingest.utils.file_processing_uti
     get_pmids_from_exclude_list
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.xml_to_json import \
     generate_json
-from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references
+from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references, \
+    raise_failed_inserts
 # from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.pubmed_update_resources_nlm import \
 #    update_resource_pubmed_nlm
 from agr_literature_service.lit_processing.data_ingest.dqm_ingest.get_dqm_data import \
@@ -710,15 +711,18 @@ def sort_dqm_references(input_path, input_mod, update_all_papers=False, base_dir
         # sanitize_pubmed_json_list(pmids_wanted, [])
 
         bad_date_published = {}
+        failed_inserts: list = []
         # load new PubMed papers (REFERENCE_PUBMED_<mod>_1.json) into database
         json_filepath = base_path + 'process_dqm_update_' + mod + '/sanitized_reference_json/REFERENCE_PUBMED_' + mod + '_1.json'
         find_unparsable_date_published(json_filepath, bad_date_published)
-        post_references(json_filepath, live_change)
+        post_references(json_filepath, live_change, failed_inserts)
 
         # load new non PubMed papers (REFERENCE_PUBMOD_<mod>_1.json) into database
         json_filepath = base_path + 'process_dqm_update_' + mod + '/sanitized_reference_json/REFERENCE_PUBMOD_' + mod + '_1.json'
         find_unparsable_date_published(json_filepath, bad_date_published)
-        post_references(json_filepath, live_change)
+        post_references(json_filepath, live_change, failed_inserts)
+        # stop before the md5sums are saved, so the MOD's papers are processed again on the next run
+        raise_failed_inserts(failed_inserts)
 
         # update s3 md5sum only if prod, to test develop copy file from s3 prod to s3 develop
         # https://s3.console.aws.amazon.com/s3/buckets/agr-literature?prefix=develop%2Freference%2Fmetadata%2Fmd5sum%2F&region=us-east-1&showversions=false#
