@@ -179,6 +179,34 @@ class TestPostReferenceToDb:
         assert db.query(ModCorpusAssociationModel).count() == 1
         assert db.query(ReferenceModReferencetypeAssociationModel).count() == 1
 
+    @pytest.mark.parametrize("step", ["cross_reference", "mod_reference_type", "mod_corpus_association"])
+    def test_the_database_error_itself_is_reported(self, db, populate_test_mod_reference_types, # noqa
+                                                   tmp_path, monkeypatch, step):
+        """SCRUM-7143: a step that only logged a database error left the session unusable, so the error
+        reported was the PendingRollbackError of the next step."""
+        populate_test_mods()
+        monkeypatch.setenv("CRON_LOG_STREAM_DIR", str(tmp_path))
+        fields = {}
+        if step == "cross_reference":
+            # a paper can only have one WB id
+            fields["crossReferences"] = [{"id": "WB:WBPaper00070386"}, {"id": "WB:WBPaper00070387"},
+                                         {"id": "DOI:10.17912/micropub.biology.002568"}]
+        elif step == "mod_corpus_association":
+            fields["modCorpusAssociations"] = [{"modAbbreviation": "WB", "modCorpusSortSource": "dqm_files",
+                                                "corpus": True}] * 2
+        else:
+            def insert_unknown_type(db_session, _types, _mod, _label, reference_id, commit=True):
+                db_session.add(ReferenceModReferencetypeAssociationModel(reference_id=reference_id,
+                                                                         mod_referencetype_id=-1))
+                db_session.flush()
+            monkeypatch.setattr(post_reference_to_db, "insert_mod_reference_type_into_db", insert_unknown_type)
+
+        assert post_reference_to_db.post_references(_one_new_reference(tmp_path, **fields)) == []
+        record = (tmp_path / "2").read_text()
+        assert "first WB:WBPaper00070386: IntegrityError" in record
+        assert "PendingRollbackError" not in record
+        assert db.query(ReferenceModel).count() == 0
+
     def test_dry_run_saves_nothing(self, db, populate_test_mod_reference_types, tmp_path): # noqa
         populate_test_mods()
         assert len(post_reference_to_db.post_references(_one_new_reference(tmp_path), live_change=False)) == 1

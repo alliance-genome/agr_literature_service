@@ -5,6 +5,8 @@ from os import listdir, path
 import json
 from typing import List
 
+from sqlalchemy.exc import DBAPIError
+
 from agr_literature_service.api.crud.mod_reference_type_crud import insert_mod_reference_type_into_db
 from agr_literature_service.lit_processing.data_ingest.utils.alliance_category_utils import set_reference_category
 from agr_literature_service.api.models import CrossReferenceModel, ReferenceModel, \
@@ -120,7 +122,10 @@ def read_data_and_load_references(db_session, json_data, journal_to_resource_id,
 
     A reference is committed once, when all of it is loaded. One whose authors, MOD data, ... cannot be
     added is rolled back and reported as an ABC-REFERENCE-LOAD-FAILED error, but it does not fail the load:
-    such a failure is usually bad data in the MOD's file, so it would fail the MOD on every run."""
+    such a failure is usually bad data in the MOD's file, so it would fail the MOD on every run.
+
+    The steps log and skip a row they cannot use, but pass on an error from the database (DBAPIError): the
+    session needs a rollback after it, so the next step would fail with a PendingRollbackError that hides it."""
 
     added = {}
     failed_inserts = []
@@ -224,9 +229,13 @@ def insert_mod_corpus_associations(db_session, primaryId, reference_id, mod_to_m
                                             mod_corpus_sort_source=x['modCorpusSortSource'],
                                             corpus=x['corpus'])
             db_session.add(mca)
+            # here, so that add_corpus_entry_tags does not meet (and only log) an error of this row
+            db_session.flush()
             log.info(primaryId + ": INSERT MOD_CORPUS_ASSOCIATION: for reference_id = " + str(reference_id) + ", mod_id = " + str(mod_id) + ", mod_corpus_sort_source = " + x['modCorpusSortSource'])
             if x['modAbbreviation'] in CORPUS_ENTRY_TAGS and x['corpus']:
                 add_corpus_entry_tags(db_session, reference_id, mod_id, log, x['modAbbreviation'], commit=False)
+        except DBAPIError:
+            raise
         except Exception as e:
             log.info(primaryId + ": INSERT MOD_CORPUS_ASSOCIATION: for reference_id = " + str(reference_id) + ", mod_id = " + str(mod_id) + ", mod_corpus_sort_source = " + x['modCorpusSortSource'] + " " + str(e))
 
@@ -250,6 +259,8 @@ def insert_mod_reference_types(db_session, primaryId, reference_id, mod_ref_type
             insert_mod_reference_type_into_db(db_session, pubmed_types, x['source'], x['referenceType'], reference_id,
                                               commit=False)
             log.info(primaryId + ": INSERT MOD_REFERENCE_TYPE: for reference_id = " + str(reference_id) + ", source = " + str(x['source']) + ", reference_type = " + str(x['referenceType']))
+        except DBAPIError:
+            raise
         except Exception as e:
             log.info(primaryId + ": INSERT MOD_REFERENCE_TYPE: for reference_id = " + str(reference_id) + ", source = " + str(x['source']) + ", reference_type = " + str(x['referenceType']) + " " + str(e))
 
@@ -359,6 +370,8 @@ def insert_cross_references(db_session, primaryId, reference_id, doi_to_referenc
                 db_session.add(cross_ref)
                 foundXREF += 1
                 log.info(primaryId + ": INSERT CROSS_REFERENCE: " + curie)
+        except DBAPIError:
+            raise
         except Exception as e:
             log.info(primaryId + ": INSERT CROSS_REFERENCE: " + curie + " failed: " + str(e))
     return foundXREF
