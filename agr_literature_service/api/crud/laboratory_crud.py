@@ -15,6 +15,7 @@ from agr_literature_service.api.models import (
     ModModel,
 )
 from agr_literature_service.api.schemas import LaboratorySchemaCreate
+from agr_literature_service.api.crud import vocabulary_crud
 from agr_literature_service.api.crud.user_utils import map_to_user_id
 from agr_literature_service.global_utils import get_next_laboratory_curie
 
@@ -153,6 +154,7 @@ def create(db: Session, payload: LaboratorySchemaCreate) -> LaboratoryModel:
     # designations are created.
     resolved_allele_designations = _resolve_inline_allele_designations(db, allele_designations_data)
     _validate_inline_xrefs(db, xrefs_data)
+    vocabulary_crud.take_country(db, data)
 
     # Allocate the curie from MATI (like reference/resource/person). Done after all
     # validation above so a rejected request doesn't waste an external MATI id.
@@ -237,13 +239,14 @@ def patch(db: Session, curie_or_laboratory_id: str, patch_dict: Dict[str, Any]) 
 
     ALLOWED = {
         "name", "strain_designation", "institution", "webpage",
-        "city", "state", "postal_code", "country", "street_address",
+        "city", "state", "postal_code", "country_vocab_term_abc_id", "street_address",
         "email", "email_visibility", "lab_is_open", "status",
         "research_area", "short_research_description",
         "additional_information", "private_note",
     }
     # NOT NULL columns must not be set to null via PATCH.
     NOT_NULL = {"lab_is_open", "status"}
+    vocabulary_crud.take_country(db, data)
     for field, value in data.items():
         if field not in ALLOWED:
             continue
