@@ -19,7 +19,7 @@ from agr_literature_service.api.models import (
     LaboratoryPersonModel,
 )
 from agr_literature_service.api.schemas import PersonSchemaCreate
-from agr_literature_service.api.crud import author_person_matching
+from agr_literature_service.api.crud import author_person_matching, vocabulary_crud
 from agr_literature_service.api.crud.user_utils import map_to_user_id
 from agr_literature_service.global_utils import get_next_person_curie
 
@@ -128,6 +128,8 @@ def create(db: Session, payload: PersonSchemaCreate) -> PersonModel:  # noqa: C9
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail=f"Cross-reference '{curie}' already exists",
                 )
+
+    vocabulary_crud.take_country(db, data)
 
     data["curie"] = get_next_person_curie(db)
 
@@ -284,10 +286,12 @@ def patch(db: Session, curie_or_person_id: str, patch_dict: Dict[str, Any]) -> D
     ALLOWED = {
         "display_name", "mod_roles",
         "webpage", "active_status", "privacy",
-        "city", "state", "postal_code", "country", "street_address",
+        "city", "state", "postal_code", "country_vocab_term_abc_id", "street_address",
         "biography_research_interest",
         "unsubscribe",
     }
+    address_patched = bool(ADDRESS_FIELDS & data.keys())
+    vocabulary_crud.take_country(db, data)
     for field, value in data.items():
         if field not in ALLOWED:
             continue
@@ -296,7 +300,7 @@ def patch(db: Session, curie_or_person_id: str, patch_dict: Dict[str, Any]) -> D
         setattr(obj, field, value)
 
     # Update address_last_updated if any address field was patched
-    if ADDRESS_FIELDS & data.keys():
+    if address_patched:
         obj.address_last_updated = datetime.utcnow()
 
     db.commit()

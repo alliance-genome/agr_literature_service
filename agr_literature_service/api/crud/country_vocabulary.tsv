@@ -1,0 +1,252 @@
+# SCRUM-6260 country vocabulary, built from ISO 3166-1 (pycountry 26.2.16) by lit_processing/oneoff_scripts/SCRUM-6260_build_country_vocabulary.py
+alpha_2	name	obsolete	synonyms
+AD	Andorra		AD | AND | Principality of Andorra
+AE	United Arab Emirates		AE | ARE
+AF	Afghanistan		AF | AFG | Islamic Republic of Afghanistan
+AG	Antigua and Barbuda		AG | ATG
+AI	Anguilla		AI | AIA
+AL	Albania		AL | ALB | Republic of Albania
+AM	Armenia		AM | ARM | Republic of Armenia
+AO	Angola		AO | AGO | Republic of Angola
+AQ	Antarctica		AQ | ATA
+AR	Argentina		AR | ARG | Argentine Republic
+AS	American Samoa		AS | ASM
+AT	Austria		AT | AUT | Republic of Austria
+AU	Australia		AU | AUS
+AW	Aruba		AW | ABW
+AX	Åland Islands		AX | ALA
+AZ	Azerbaijan		AZ | AZE | Republic of Azerbaijan
+BA	Bosnia and Herzegovina		BA | BIH | Republic of Bosnia and Herzegovina
+BB	Barbados		BB | BRB
+BD	Bangladesh		BD | BGD | People's Republic of Bangladesh
+BE	Belgium		BE | BEL | Kingdom of Belgium
+BF	Burkina Faso		BF | BFA
+BG	Bulgaria		BG | BGR | Republic of Bulgaria
+BH	Bahrain		BH | BHR | Kingdom of Bahrain
+BI	Burundi		BI | BDI | Republic of Burundi
+BJ	Benin		BJ | BEN | Republic of Benin
+BL	Saint Barthélemy		BL | BLM
+BM	Bermuda		BM | BMU
+BN	Brunei		BN | BRN | Brunei Darussalam
+BO	Bolivia		BO | BOL | Bolivia, Plurinational State of | Plurinational State of Bolivia
+BQ	Bonaire, Sint Eustatius and Saba		BQ | BES
+BR	Brazil		BR | BRA | Federative Republic of Brazil
+BS	Bahamas		BS | BHS | Commonwealth of the Bahamas
+BT	Bhutan		BT | BTN | Kingdom of Bhutan
+BV	Bouvet Island		BV | BVT
+BW	Botswana		BW | BWA | Republic of Botswana
+BY	Belarus		BY | BLR | Republic of Belarus
+BZ	Belize		BZ | BLZ
+CA	Canada		CA | CAN
+CC	Cocos (Keeling) Islands		CC | CCK
+CD	Democratic Republic of the Congo		CD | COD | Congo, The Democratic Republic of the
+CF	Central African Republic		CF | CAF
+CG	Congo		CG | COG | Republic of the Congo
+CH	Switzerland		CH | CHE | Swiss Confederation
+CI	Côte d'Ivoire		CI | CIV | Republic of Côte d'Ivoire | Ivory Coast
+CK	Cook Islands		CK | COK
+CL	Chile		CL | CHL | Republic of Chile
+CM	Cameroon		CM | CMR | Republic of Cameroon
+CN	China		CN | CHN | People's Republic of China
+CO	Colombia		CO | COL | Republic of Colombia
+CR	Costa Rica		CR | CRI | Republic of Costa Rica
+CU	Cuba		CU | CUB | Republic of Cuba
+CV	Cabo Verde		CV | CPV | Republic of Cabo Verde | Cape Verde
+CW	Curaçao		CW | CUW
+CX	Christmas Island		CX | CXR
+CY	Cyprus		CY | CYP | Republic of Cyprus
+CZ	Czech Republic		CZ | CZE | Czechia
+DE	Germany		DE | DEU | Federal Republic of Germany
+DJ	Djibouti		DJ | DJI | Republic of Djibouti
+DK	Denmark		DK | DNK | Kingdom of Denmark
+DM	Dominica		DM | DMA | Commonwealth of Dominica
+DO	Dominican Republic		DO | DOM
+DZ	Algeria		DZ | DZA | People's Democratic Republic of Algeria
+EC	Ecuador		EC | ECU | Republic of Ecuador
+EE	Estonia		EE | EST | Republic of Estonia
+EG	Egypt		EG | EGY | Arab Republic of Egypt
+EH	Western Sahara		EH | ESH
+ER	Eritrea		ER | ERI | the State of Eritrea
+ES	Spain		ES | ESP | Kingdom of Spain
+ET	Ethiopia		ET | ETH | Federal Democratic Republic of Ethiopia
+FI	Finland		FI | FIN | Republic of Finland
+FJ	Fiji		FJ | FJI | Republic of Fiji
+FK	Falkland Islands		FK | FLK | Falkland Islands (Malvinas)
+FM	Micronesia		FM | FSM | Micronesia, Federated States of | Federated States of Micronesia
+FO	Faroe Islands		FO | FRO
+FR	France		FR | FRA | French Republic
+GA	Gabon		GA | GAB | Gabonese Republic
+GB	United Kingdom		GB | GBR | United Kingdom of Great Britain and Northern Ireland | UK | U.K. | Great Britain | Britain | England | Scotland | Wales | Northern Ireland
+GD	Grenada		GD | GRD
+GE	Georgia		GE | GEO
+GF	French Guiana		GF | GUF
+GG	Guernsey		GG | GGY
+GH	Ghana		GH | GHA | Republic of Ghana
+GI	Gibraltar		GI | GIB
+GL	Greenland		GL | GRL
+GM	Gambia		GM | GMB | Republic of the Gambia
+GN	Guinea		GN | GIN | Republic of Guinea
+GP	Guadeloupe		GP | GLP
+GQ	Equatorial Guinea		GQ | GNQ | Republic of Equatorial Guinea
+GR	Greece		GR | GRC | Hellenic Republic
+GS	South Georgia and the South Sandwich Islands		GS | SGS
+GT	Guatemala		GT | GTM | Republic of Guatemala
+GU	Guam		GU | GUM
+GW	Guinea-Bissau		GW | GNB | Republic of Guinea-Bissau
+GY	Guyana		GY | GUY | Republic of Guyana
+HK	Hong Kong		HK | HKG | Hong Kong Special Administrative Region of China
+HM	Heard Island and McDonald Islands		HM | HMD
+HN	Honduras		HN | HND | Republic of Honduras
+HR	Croatia		HR | HRV | Republic of Croatia
+HT	Haiti		HT | HTI | Republic of Haiti
+HU	Hungary		HU | HUN
+ID	Indonesia		ID | IDN | Republic of Indonesia
+IE	Ireland		IE | IRL
+IL	Israel		IL | ISR | State of Israel
+IM	Isle of Man		IM | IMN
+IN	India		IN | IND | Republic of India
+IO	British Indian Ocean Territory		IO | IOT
+IQ	Iraq		IQ | IRQ | Republic of Iraq
+IR	Iran		IR | IRN | Iran, Islamic Republic of | Islamic Republic of Iran
+IS	Iceland		IS | ISL | Republic of Iceland
+IT	Italy		IT | ITA | Italian Republic
+JE	Jersey		JE | JEY
+JM	Jamaica		JM | JAM
+JO	Jordan		JO | JOR | Hashemite Kingdom of Jordan
+JP	Japan		JP | JPN
+KE	Kenya		KE | KEN | Republic of Kenya
+KG	Kyrgyzstan		KG | KGZ | Kyrgyz Republic
+KH	Cambodia		KH | KHM | Kingdom of Cambodia
+KI	Kiribati		KI | KIR | Republic of Kiribati
+KM	Comoros		KM | COM | Union of the Comoros
+KN	Saint Kitts and Nevis		KN | KNA
+KP	North Korea		KP | PRK | Korea, Democratic People's Republic of | Democratic People's Republic of Korea
+KR	South Korea		KR | KOR | Korea, Republic of | Republic of Korea
+KW	Kuwait		KW | KWT | State of Kuwait
+KY	Cayman Islands		KY | CYM
+KZ	Kazakhstan		KZ | KAZ | Republic of Kazakhstan
+LA	Laos		LA | LAO | Lao People's Democratic Republic
+LB	Lebanon		LB | LBN | Lebanese Republic
+LC	Saint Lucia		LC | LCA
+LI	Liechtenstein		LI | LIE | Principality of Liechtenstein
+LK	Sri Lanka		LK | LKA | Democratic Socialist Republic of Sri Lanka
+LR	Liberia		LR | LBR | Republic of Liberia
+LS	Lesotho		LS | LSO | Kingdom of Lesotho
+LT	Lithuania		LT | LTU | Republic of Lithuania
+LU	Luxembourg		LU | LUX | Grand Duchy of Luxembourg
+LV	Latvia		LV | LVA | Republic of Latvia
+LY	Libya		LY | LBY
+MA	Morocco		MA | MAR | Kingdom of Morocco
+MC	Monaco		MC | MCO | Principality of Monaco
+MD	Moldova		MD | MDA | Moldova, Republic of | Republic of Moldova
+ME	Montenegro		ME | MNE
+MF	Saint Martin (French part)		MF | MAF
+MG	Madagascar		MG | MDG | Republic of Madagascar
+MH	Marshall Islands		MH | MHL | Republic of the Marshall Islands
+MK	North Macedonia		MK | MKD | Republic of North Macedonia | Macedonia
+ML	Mali		ML | MLI | Republic of Mali
+MM	Myanmar		MM | MMR | Republic of Myanmar | Burma
+MN	Mongolia		MN | MNG
+MO	Macao		MO | MAC | Macao Special Administrative Region of China
+MP	Northern Mariana Islands		MP | MNP | Commonwealth of the Northern Mariana Islands
+MQ	Martinique		MQ | MTQ
+MR	Mauritania		MR | MRT | Islamic Republic of Mauritania
+MS	Montserrat		MS | MSR
+MT	Malta		MT | MLT | Republic of Malta
+MU	Mauritius		MU | MUS | Republic of Mauritius
+MV	Maldives		MV | MDV | Republic of Maldives
+MW	Malawi		MW | MWI | Republic of Malawi
+MX	Mexico		MX | MEX | United Mexican States
+MY	Malaysia		MY | MYS
+MZ	Mozambique		MZ | MOZ | Republic of Mozambique
+NA	Namibia		NA | NAM | Republic of Namibia
+NC	New Caledonia		NC | NCL
+NE	Niger		NE | NER | Republic of the Niger
+NF	Norfolk Island		NF | NFK
+NG	Nigeria		NG | NGA | Federal Republic of Nigeria
+NI	Nicaragua		NI | NIC | Republic of Nicaragua
+NL	Netherlands		NL | NLD | Kingdom of the Netherlands | Holland
+NO	Norway		NO | NOR | Kingdom of Norway
+NP	Nepal		NP | NPL | Federal Democratic Republic of Nepal
+NR	Nauru		NR | NRU | Republic of Nauru
+NU	Niue		NU | NIU
+NZ	New Zealand		NZ | NZL
+OM	Oman		OM | OMN | Sultanate of Oman
+PA	Panama		PA | PAN | Republic of Panama
+PE	Peru		PE | PER | Republic of Peru
+PF	French Polynesia		PF | PYF
+PG	Papua New Guinea		PG | PNG | Independent State of Papua New Guinea
+PH	Philippines		PH | PHL | Republic of the Philippines
+PK	Pakistan		PK | PAK | Islamic Republic of Pakistan
+PL	Poland		PL | POL | Republic of Poland
+PM	Saint Pierre and Miquelon		PM | SPM
+PN	Pitcairn		PN | PCN
+PR	Puerto Rico		PR | PRI
+PS	Palestine		PS | PSE | Palestine, State of | the State of Palestine
+PT	Portugal		PT | PRT | Portuguese Republic
+PW	Palau		PW | PLW | Republic of Palau
+PY	Paraguay		PY | PRY | Republic of Paraguay
+QA	Qatar		QA | QAT | State of Qatar
+RE	Réunion		RE | REU
+RO	Romania		RO | ROU
+RS	Serbia		RS | SRB | Republic of Serbia
+RU	Russia		RU | RUS | Russian Federation
+RW	Rwanda		RW | RWA | Rwandese Republic
+SA	Saudi Arabia		SA | SAU | Kingdom of Saudi Arabia
+SB	Solomon Islands		SB | SLB
+SC	Seychelles		SC | SYC | Republic of Seychelles
+SD	Sudan		SD | SDN | Republic of the Sudan
+SE	Sweden		SE | SWE | Kingdom of Sweden
+SG	Singapore		SG | SGP | Republic of Singapore
+SH	Saint Helena, Ascension and Tristan da Cunha		SH | SHN
+SI	Slovenia		SI | SVN | Republic of Slovenia
+SJ	Svalbard and Jan Mayen		SJ | SJM
+SK	Slovakia		SK | SVK | Slovak Republic
+SL	Sierra Leone		SL | SLE | Republic of Sierra Leone
+SM	San Marino		SM | SMR | Republic of San Marino
+SN	Senegal		SN | SEN | Republic of Senegal
+SO	Somalia		SO | SOM | Federal Republic of Somalia
+SR	Suriname		SR | SUR | Republic of Suriname
+SS	South Sudan		SS | SSD | Republic of South Sudan
+ST	Sao Tome and Principe		ST | STP | Democratic Republic of Sao Tome and Principe
+SV	El Salvador		SV | SLV | Republic of El Salvador
+SX	Sint Maarten (Dutch part)		SX | SXM
+SY	Syria		SY | SYR | Syrian Arab Republic
+SZ	Eswatini		SZ | SWZ | Kingdom of Eswatini | Swaziland
+TC	Turks and Caicos Islands		TC | TCA
+TD	Chad		TD | TCD | Republic of Chad
+TF	French Southern Territories		TF | ATF
+TG	Togo		TG | TGO | Togolese Republic
+TH	Thailand		TH | THA | Kingdom of Thailand
+TJ	Tajikistan		TJ | TJK | Republic of Tajikistan
+TK	Tokelau		TK | TKL
+TL	Timor-Leste		TL | TLS | Democratic Republic of Timor-Leste
+TM	Turkmenistan		TM | TKM
+TN	Tunisia		TN | TUN | Republic of Tunisia
+TO	Tonga		TO | TON | Kingdom of Tonga
+TR	Türkiye		TR | TUR | Republic of Türkiye | Turkey | Turkiye
+TT	Trinidad and Tobago		TT | TTO | Republic of Trinidad and Tobago
+TV	Tuvalu		TV | TUV
+TW	Taiwan		TW | TWN | Taiwan, Province of China
+TZ	Tanzania		TZ | TZA | Tanzania, United Republic of | United Republic of Tanzania
+UA	Ukraine		UA | UKR
+UG	Uganda		UG | UGA | Republic of Uganda
+UM	United States Minor Outlying Islands		UM | UMI
+US	United States of America		US | USA | United States | U.S.A. | U.S.
+UY	Uruguay		UY | URY | Eastern Republic of Uruguay
+UZ	Uzbekistan		UZ | UZB | Republic of Uzbekistan
+VA	Holy See (Vatican City State)		VA | VAT | Vatican | Vatican City
+VC	Saint Vincent and the Grenadines		VC | VCT
+VE	Venezuela		VE | VEN | Venezuela, Bolivarian Republic of | Bolivarian Republic of Venezuela
+VG	British Virgin Islands		VG | VGB | Virgin Islands, British
+VI	U.S. Virgin Islands		VI | VIR | Virgin Islands, U.S. | Virgin Islands of the United States
+VN	Vietnam		VN | VNM | Viet Nam | Socialist Republic of Viet Nam
+VU	Vanuatu		VU | VUT | Republic of Vanuatu
+WF	Wallis and Futuna		WF | WLF
+WS	Samoa		WS | WSM | Independent State of Samoa
+YE	Yemen		YE | YEM | Republic of Yemen
+YT	Mayotte		YT | MYT
+ZA	South Africa		ZA | ZAF | Republic of South Africa
+ZM	Zambia		ZM | ZMB | Republic of Zambia
+ZW	Zimbabwe		ZW | ZWE | Republic of Zimbabwe
+	Korea	obsolete	

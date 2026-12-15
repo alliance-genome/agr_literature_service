@@ -1,8 +1,10 @@
 from typing import Dict
-from sqlalchemy import (BigInteger, Column, String, ARRAY, Boolean, CheckConstraint, UniqueConstraint)
+from sqlalchemy import (BigInteger, Column, ForeignKey, String, ARRAY, Boolean, CheckConstraint,
+                        UniqueConstraint)
 from sqlalchemy.orm import relationship
 from agr_literature_service.api.database.base import Base
 from agr_literature_service.api.database.versioning import enable_versioning
+from agr_literature_service.api.models.vocabulary_term_abc_model import term_ref
 from agr_literature_service.api.models.audited_model import AuditedModel
 
 enable_versioning()
@@ -43,8 +45,16 @@ class LaboratoryModel(Base, AuditedModel):
     city = Column(String(), nullable=True)
     state = Column(String(), nullable=True)
     postal_code = Column(String(), nullable=True)
-    country = Column(String(), nullable=True)
     street_address = Column(String(), nullable=True)
+    # Controlled vocabulary (SCRUM-6260): FK to a "country" vocabulary term. The API
+    # accepts the term id as ``country`` and returns ``country`` as {value, label, is_obsolete}.
+    country_vocab_term_abc_id = Column(
+        BigInteger,
+        ForeignKey("vocabulary_term_abc.id"),
+        nullable=True,
+        index=True,
+    )
+    country_term = relationship("VocabularyTermAbcModel", lazy="joined")
 
     email = Column(ARRAY(String), nullable=True)
     # Controlled vocabulary enforced by the API (public / logged_in_user / not_shown).
@@ -85,6 +95,11 @@ class LaboratoryModel(Base, AuditedModel):
         back_populates="laboratory",
         cascade="all, delete-orphan",
     )
+
+    @property
+    def country(self):
+        """The country term as the {value, label, is_obsolete} object the API returns."""
+        return term_ref(self.country_term)
 
     def __str__(self) -> str:
         return f"{self.name} ({self.curie})"

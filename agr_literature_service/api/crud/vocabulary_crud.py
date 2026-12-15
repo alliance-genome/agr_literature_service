@@ -16,6 +16,7 @@ from fastapi import HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session, selectinload
 
+from agr_literature_service.api.crud.country_vocabulary import COUNTRY_VOCAB, fold
 from agr_literature_service.api.schemas.person_schemas import ActiveStatus, Privacy
 from agr_literature_service.api.schemas.laboratory_schemas import (
     LaboratoryStatus, EmailVisibility
@@ -38,7 +39,7 @@ def list_vocabularies(db: Session) -> List[str]:
     return sorted(set(_STATIC_VOCABULARIES) | table_backed)
 
 
-def get_vocabulary(db: Session, name: str) -> List[Dict[str, Any]]:
+def get_vocabulary(db: Session, name: str, include_synonyms: bool = False) -> List[Dict[str, Any]]:
     """Return the vocabulary's terms as uniform ``{value, label, is_obsolete}`` objects.
 
     The shape is the same regardless of source so the UI has one code path. For a
@@ -48,10 +49,15 @@ def get_vocabulary(db: Session, name: str) -> List[Dict[str, Any]]:
     ``label``, and the real ``is_obsolete`` flag — and return obsolete terms too, so
     the UI can resolve a stored id to its label while filtering obsolete terms out of
     the dropdown.
+
+    ``include_synonyms`` adds each table-backed term's ``synonyms`` (a list of
+    names), so a client can match free text such as a parsed affiliation's
+    ``USA`` to its term (SCRUM-6260). Static vocabularies have none.
     """
     literal = _STATIC_VOCABULARIES.get(name)
     if literal is not None:
-        return [{"value": v, "label": v, "is_obsolete": False} for v in get_args(literal)]
+        extra: Dict[str, Any] = {"synonyms": []} if include_synonyms else {}
+        return [{"value": v, "label": v, "is_obsolete": False, **extra} for v in get_args(literal)]
 
     # Imported lazily so the static-enum path stays free of the ORM/DB import chain.
     from agr_literature_service.api.models import (
@@ -65,11 +71,18 @@ def get_vocabulary(db: Session, name: str) -> List[Dict[str, Any]]:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Unknown vocabulary '{name}'",
         )
-    terms = db.query(VocabularyTermAbcModel).filter(
+    query = db.query(VocabularyTermAbcModel).filter(
         VocabularyTermAbcModel.vocabulary_abc_id == vocab.vocabulary_abc_id
-    ).order_by(VocabularyTermAbcModel.name).all()
-    return [{"value": t.vocabulary_term_abc_id, "label": t.name, "is_obsolete": t.is_obsolete}
-            for t in terms]
+    ).order_by(VocabularyTermAbcModel.name)
+    if include_synonyms:
+        query = query.options(selectinload(VocabularyTermAbcModel.synonyms))
+    out = []
+    for t in query.all():
+        term = {"value": t.vocabulary_term_abc_id, "label": t.name, "is_obsolete": t.is_obsolete}
+        if include_synonyms:
+            term["synonyms"] = sorted(s.synonym_name for s in t.synonyms)
+        out.append(term)
+    return out
 
 
 def search_vocabulary(db: Session, name: str, q: str) -> List[Dict[str, Any]]:
@@ -78,7 +91,11 @@ def search_vocabulary(db: Session, name: str, q: str) -> List[Dict[str, Any]]:
     Obsolete terms are excluded: autocomplete is a selection surface, and picking an
     obsolete term would only earn a 422 from ``validate_term_id`` on save. (Contrast
     ``get_vocabulary``, which *keeps* obsolete terms so the UI can resolve a stored id
-    to its label.)"""
+    to its label.)
+
+    Matching ignores accents, case and punctuation (``fold``): ``turkiye`` finds
+    Türkiye, ``cote d`` finds Côte d'Ivoire, ``usa`` finds United States of America
+    through its synonym (SCRUM-6260)."""
     from agr_literature_service.api.models import (
         VocabularyAbcModel, VocabularyTermAbcModel
     )
@@ -90,7 +107,7 @@ def search_vocabulary(db: Session, name: str, q: str) -> List[Dict[str, Any]]:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Unknown vocabulary '{name}'",
         )
-    needle = q.strip().lower()
+    needle = fold(q)
     terms = db.query(VocabularyTermAbcModel).options(
         selectinload(VocabularyTermAbcModel.synonyms)
     ).filter(
@@ -101,7 +118,7 @@ def search_vocabulary(db: Session, name: str, q: str) -> List[Dict[str, Any]]:
         if t.is_obsolete:
             continue
         names = [t.name] + [s.synonym_name for s in t.synonyms]
-        if any(needle in n.lower() for n in names):
+        if any(needle in fold(n) for n in names):
             out.append({"value": t.vocabulary_term_abc_id, "label": t.name,
                         "is_obsolete": t.is_obsolete})
     return out
@@ -164,3 +181,16 @@ def validate_term_id(db: Session, vocabulary_key: str, term_id: int) -> None:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Term id {term_id} is obsolete and cannot be assigned",
         )
+
+
+def take_country(db: Session, data: Dict[str, Any]) -> None:
+    """Move an API ``country`` (a ``country`` vocabulary term id) in a create or patch
+    payload to the country_vocab_term_abc_id column, after validate_term_id; None
+    clears it. Nothing happens when the payload has no ``country``, so a patch of
+    another field never re-validates a country that has since gone obsolete."""
+    if "country" not in data:
+        return
+    term_id = data.pop("country")
+    if term_id is not None:
+        validate_term_id(db, COUNTRY_VOCAB, term_id)
+    data["country_vocab_term_abc_id"] = term_id

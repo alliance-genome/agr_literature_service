@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import List, Literal, Optional
+from typing import List, Literal, Optional, TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict, Field
 
 from .base_schemas import AuditedObjectModelSchema
@@ -17,6 +17,11 @@ from .person_cross_reference_schemas import (
 from .person_name_schemas import PersonNameSchemaCreate, PersonNameSchemaRelated
 from .person_note_schemas import PersonNoteSchemaCreate, PersonNoteSchemaRelated
 from .laboratory_person_schemas import LaboratoryPersonSchemaRelated
+
+if TYPE_CHECKING:
+    # Typing only, as in laboratory_person_schemas: the country forward reference is
+    # resolved by laboratory_person_crud's model_rebuild() (schemas<->crud import cycle).
+    from agr_literature_service.api.crud.vocabulary_crud import VocabularyTermRefSchema
 
 ActiveStatus = Literal["active", "retired", "deceased"]
 Privacy = Literal["show_all", "logged_in_only", "fully_hidden", "hide_email"]
@@ -34,7 +39,7 @@ class PersonSchemaPost(BaseModel):
     city: Optional[str] = None
     state: Optional[str] = None
     postal_code: Optional[str] = None
-    country: Optional[str] = None
+    country: Optional[int] = None   # a "country" vocabulary term id
     street_address: Optional[str] = None
     biography_research_interest: Optional[str] = None
     unsubscribe: bool = False
@@ -62,7 +67,7 @@ class PersonSchemaUpdate(BaseModel):
     city: Optional[str] = None
     state: Optional[str] = None
     postal_code: Optional[str] = None
-    country: Optional[str] = None
+    country: Optional[int] = None   # a "country" vocabulary term id
     street_address: Optional[str] = None
     biography_research_interest: Optional[str] = None
     unsubscribe: Optional[bool] = None
@@ -81,7 +86,7 @@ class PersonSchemaShow(AuditedObjectModelSchema):
     city: Optional[str] = None
     state: Optional[str] = None
     postal_code: Optional[str] = None
-    country: Optional[str] = None
+    country: Optional[VocabularyTermRefSchema] = None
     street_address: Optional[str] = None
     address_last_updated: Optional[datetime] = None
     biography_research_interest: Optional[str] = None
