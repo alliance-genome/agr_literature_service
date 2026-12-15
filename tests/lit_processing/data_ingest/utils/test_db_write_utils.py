@@ -256,6 +256,13 @@ class TestDbReadUtils:
         assert mrt_rows[0].mod_referencetype.mod.abbreviation == 'ZFIN'
         assert mrt_rows[1].mod_referencetype.mod.abbreviation == 'SGD'
 
+        # a null reference type (WB, SCRUM-7143) adds nothing and removes nothing
+        for no_type in ({"source": "ZFIN"}, {"source": "ZFIN", "referenceType": None}):
+            assert update_mod_reference_types(db, reference_id, db_entry.get('mod_referencetypes', []),
+                                              [no_type], set(), logger) == set()
+        db.commit()
+        assert db.query(ReferenceModReferencetypeAssociationModel).filter_by(reference_id=reference_id).count() == 2
+
         ## test mark_not_in_mod_papers_as_out_of_corpus()
         mod_corpus_associations = [
             {
