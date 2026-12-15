@@ -1,14 +1,18 @@
 import argparse
 import logging
+import sys
 from os import listdir, path
 import json
 from typing import List
+
+from sqlalchemy.exc import DBAPIError
 
 from agr_literature_service.api.crud.mod_reference_type_crud import insert_mod_reference_type_into_db
 from agr_literature_service.lit_processing.data_ingest.utils.alliance_category_utils import set_reference_category
 from agr_literature_service.api.models import CrossReferenceModel, ReferenceModel, \
     AuthorModel, ModCorpusAssociationModel, ModModel, ReferenceRelationModel, \
     MeshDetailModel
+from agr_literature_service.lit_processing.utils.container_log_utils import emit_error_record
 from agr_literature_service.lit_processing.utils.sqlalchemy_utils import create_postgres_session
 from agr_literature_service.lit_processing.utils.db_read_utils import get_journal_data, \
     get_doi_data, get_reference_by_pmid
@@ -87,11 +91,15 @@ def raise_failed_inserts(failed_inserts):
 
     if not failed_inserts:
         return
-    primaryId, error = failed_inserts[0]
+    raise RuntimeError(_failure_message(failed_inserts)) from failed_inserts[0][1]
+
+
+def _failure_message(failures):
+
+    primaryId, error = failures[0]
     # the first two lines of a database error are the message and its DETAIL; the rest is SQL
     reason = " ".join(str(error).splitlines()[:2])
-    raise RuntimeError(f"{len(failed_inserts)} new reference(s) not added, first {primaryId}: "
-                       f"{type(error).__name__}: {reason}") from error
+    return f"{len(failures)} new reference(s) not added, first {primaryId}: {type(error).__name__}: {reason}"
 
 
 def without_failed_inserts(pmids, failed_inserts):
@@ -101,12 +109,27 @@ def without_failed_inserts(pmids, failed_inserts):
     return [pmid for pmid in pmids if f"PMID:{pmid}" not in failed_ids]
 
 
+def _report_failed_details(failed_details):
+
+    if failed_details:
+        emit_error_record("ABC-REFERENCE-LOAD-FAILED", _failure_message(failed_details),
+                          job=path.basename(sys.argv[0]).replace(".py", ""))
+
+
 def read_data_and_load_references(db_session, json_data, journal_to_resource_id, doi_to_reference_id, mod_to_mod_id, live_change):
     """Return the references added ({primaryId: curie}) and a (primaryId, error) pair for each one that
-    could not be inserted."""
+    could not be inserted.
+
+    A reference is committed once, when all of it is loaded. One whose authors, MOD data, ... cannot be
+    added is rolled back and reported as an ABC-REFERENCE-LOAD-FAILED error, but it does not fail the load:
+    such a failure is usually bad data in the MOD's file, so it would fail the MOD on every run.
+
+    The steps log and skip a row they cannot use, but pass on an error from the database (DBAPIError): the
+    session needs a rollback after it, so the next step would fail with a PendingRollbackError that hides it."""
 
     added = {}
     failed_inserts = []
+    failed_details = []
     for entry in json_data:
 
         primaryId = set_primaryId(entry)
@@ -185,8 +208,11 @@ def read_data_and_load_references(db_session, json_data, journal_to_resource_id,
                 db_session.rollback()
             added[primaryId] = curie
         except Exception as e:
-            log.info("An error occurred when adding the new reference into database for primaryId = " + primaryId + " " + str(e))
+            log.error("An error occurred when adding the new reference into database for primaryId = " + primaryId + " "
+                      + f"{type(e).__name__}: {e}")
             db_session.rollback()
+            failed_details.append((primaryId, e))
+    _report_failed_details(failed_details)
     return added, failed_inserts
 
 
@@ -203,15 +229,21 @@ def insert_mod_corpus_associations(db_session, primaryId, reference_id, mod_to_m
                                             mod_corpus_sort_source=x['modCorpusSortSource'],
                                             corpus=x['corpus'])
             db_session.add(mca)
+            # here, so that add_corpus_entry_tags does not meet (and only log) an error of this row
+            db_session.flush()
             log.info(primaryId + ": INSERT MOD_CORPUS_ASSOCIATION: for reference_id = " + str(reference_id) + ", mod_id = " + str(mod_id) + ", mod_corpus_sort_source = " + x['modCorpusSortSource'])
             if x['modAbbreviation'] in CORPUS_ENTRY_TAGS and x['corpus']:
-                add_corpus_entry_tags(db_session, reference_id, mod_id, log, x['modAbbreviation'])
+                add_corpus_entry_tags(db_session, reference_id, mod_id, log, x['modAbbreviation'], commit=False)
+        except DBAPIError:
+            raise
         except Exception as e:
             log.info(primaryId + ": INSERT MOD_CORPUS_ASSOCIATION: for reference_id = " + str(reference_id) + ", mod_id = " + str(mod_id) + ", mod_corpus_sort_source = " + x['modCorpusSortSource'] + " " + str(e))
 
 
 def insert_mod_reference_types(db_session, primaryId, reference_id, mod_ref_types_from_json, pubmed_types: List[str]):
 
+    # WB sends "referenceType": null for a paper it has no type for (SCRUM-7143)
+    mod_ref_types_from_json = [x for x in mod_ref_types_from_json if x.get('source') and x.get('referenceType')]
     # Check if "Meeting_abstract" is in the referenceType list
     meeting_abstract_present = any(x['referenceType'] == 'Meeting_abstract' for x in mod_ref_types_from_json)
     found = {}
@@ -224,8 +256,11 @@ def insert_mod_reference_types(db_session, primaryId, reference_id, mod_ref_type
             log.info(primaryId + ": SKIP MOD_REFERENCE_TYPE: for reference_id = " + str(reference_id) + ", source = " + str(x['source']) + ", reference_type = " + str(x['referenceType']) + " due to presence of 'Meeting_abstract'")
             continue
         try:
-            insert_mod_reference_type_into_db(db_session, pubmed_types, x['source'], x['referenceType'], reference_id)
+            insert_mod_reference_type_into_db(db_session, pubmed_types, x['source'], x['referenceType'], reference_id,
+                                              commit=False)
             log.info(primaryId + ": INSERT MOD_REFERENCE_TYPE: for reference_id = " + str(reference_id) + ", source = " + str(x['source']) + ", reference_type = " + str(x['referenceType']))
+        except DBAPIError:
+            raise
         except Exception as e:
             log.info(primaryId + ": INSERT MOD_REFERENCE_TYPE: for reference_id = " + str(reference_id) + ", source = " + str(x['source']) + ", reference_type = " + str(x['referenceType']) + " " + str(e))
 
@@ -335,6 +370,8 @@ def insert_cross_references(db_session, primaryId, reference_id, doi_to_referenc
                 db_session.add(cross_ref)
                 foundXREF += 1
                 log.info(primaryId + ": INSERT CROSS_REFERENCE: " + curie)
+        except DBAPIError:
+            raise
         except Exception as e:
             log.info(primaryId + ": INSERT CROSS_REFERENCE: " + curie + " failed: " + str(e))
     return foundXREF
@@ -384,7 +421,8 @@ def insert_authors(db_session, primaryId, reference_id, author_list_from_json):
             log.info(primaryId + ": INSERT AUTHOR: " + name + " | '" + str(affiliations) + "'")
         except Exception as e:
             log.info(primaryId + ": INSERT AUTHOR: " + name + " failed: " + str(e))
-    db_session.commit()
+    # not a commit: the caller commits the reference once, when all of it is loaded (SCRUM-7143)
+    db_session.flush()
 
 
 def insert_reference(db_session, primaryId, journal_to_resource_id, entry):

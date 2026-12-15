@@ -23,7 +23,9 @@ def _update_category(db: Session, reference_ids) -> None:
     db.commit()
 
 
-def insert_mod_reference_type_into_db(db_session, pubmed_types, mod_abbreviation, referencetype_label, reference_id):
+def insert_mod_reference_type_into_db(db_session, pubmed_types, mod_abbreviation, referencetype_label, reference_id,
+                                      commit=True):
+    """commit=False only flushes, for a caller that commits the whole reference itself."""
     mod = db_session.query(ModModel).filter(ModModel.abbreviation == mod_abbreviation).one_or_none()
     if mod is None:
         raise ValueError(f"Mod with abbreviation '{mod_abbreviation}' not found.")
@@ -54,7 +56,10 @@ def insert_mod_reference_type_into_db(db_session, pubmed_types, mod_abbreviation
     if mrt is not None:
         rmrt = ReferenceModReferencetypeAssociationModel(reference_id=reference_id, mod_referencetype=mrt)
         db_session.add(rmrt)
-        db_session.commit()
+        if commit:
+            db_session.commit()
+        else:
+            db_session.flush()
         return rmrt.reference_mod_referencetype_id
     else:
         return None
