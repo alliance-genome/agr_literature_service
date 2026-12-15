@@ -83,7 +83,7 @@ class TestPostReferenceToDb:
         added = {x.curie for x in db.query(CrossReferenceModel).filter_by(curie_prefix="PMID")}
         assert added == set(primary_ids[1:])
 
-    def test_failures_are_collected_and_dropped_when_a_retry_succeeds(self, db, monkeypatch): # noqa
+    def test_failures_are_collected_and_dropped_when_a_retry_succeeds(self, db, monkeypatch, tmp_path): # noqa
         """The caller finishes its own steps first, then raises. A paper that fails for one MOD
         and is added for the next one in the same run is not a failure."""
         populate_test_mods()
@@ -101,6 +101,12 @@ class TestPostReferenceToDb:
         assert [primary_id for primary_id, _ in failed_inserts] == ["PMID:1", primary_ids[0]]
         pmids = [primary_id.replace("PMID:", "") for primary_id in primary_ids]
         assert post_reference_to_db.without_failed_inserts(pmids, failed_inserts) == pmids[1:]
+
+        # a file that has the paper but skips it does not clear the failure
+        skipping_file = tmp_path / "REFERENCE_SKIPPED.json"
+        skipping_file.write_text(json.dumps([{"primaryId": primary_ids[0]}]))
+        assert post_reference_to_db.post_references(str(skipping_file), failed_inserts=failed_inserts) == []
+        assert [primary_id for primary_id, _ in failed_inserts] == ["PMID:1", primary_ids[0]]
 
         assert len(post_reference_to_db.post_references(json_file, failed_inserts=failed_inserts)) == 1
         assert [primary_id for primary_id, _ in failed_inserts] == ["PMID:1"]

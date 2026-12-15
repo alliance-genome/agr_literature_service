@@ -66,13 +66,13 @@ def post_references(json_path, live_change=True, failed_inserts=None):  # noqa: 
             continue
         f = open(json_file)
         json_data = json.load(f)
-        # papers that failed in an earlier call with the same list are tried again here
-        tried_again = {set_primaryId(entry) for entry in json_data}
-        failed_inserts[:] = [failed for failed in failed_inserts if failed[0] not in tried_again]
-        newly_added_curies, newly_failed_inserts = read_data_and_load_references(
+        newly_added, newly_failed_inserts = read_data_and_load_references(
             db_session, json_data, journal_to_resource_id, doi_to_reference_id,
             mod_to_mod_id, live_change)
-        new_ref_curies.extend(newly_added_curies)
+        new_ref_curies.extend(newly_added.values())
+        # a paper that failed in an earlier call with the same list may have been tried again here
+        tried_again = set(newly_added) | {primaryId for primaryId, _ in newly_failed_inserts}
+        failed_inserts[:] = [failed for failed in failed_inserts if failed[0] not in tried_again]
         failed_inserts.extend(newly_failed_inserts)
     db_session.commit()
     db_session.close()
@@ -102,9 +102,10 @@ def without_failed_inserts(pmids, failed_inserts):
 
 
 def read_data_and_load_references(db_session, json_data, journal_to_resource_id, doi_to_reference_id, mod_to_mod_id, live_change):
-    """Return the curies added and a (primaryId, error) pair for each reference that could not be inserted."""
+    """Return the references added ({primaryId: curie}) and a (primaryId, error) pair for each one that
+    could not be inserted."""
 
-    new_ref_curies = []
+    added = {}
     failed_inserts = []
     for entry in json_data:
 
@@ -182,11 +183,11 @@ def read_data_and_load_references(db_session, json_data, journal_to_resource_id,
                 db_session.commit()
             else:
                 db_session.rollback()
-            new_ref_curies.append(curie)
+            added[primaryId] = curie
         except Exception as e:
             log.info("An error occurred when adding the new reference into database for primaryId = " + primaryId + " " + str(e))
             db_session.rollback()
-    return new_ref_curies, failed_inserts
+    return added, failed_inserts
 
 
 def insert_mod_corpus_associations(db_session, primaryId, reference_id, mod_to_mod_id, mod_corpus_associations_from_json):
