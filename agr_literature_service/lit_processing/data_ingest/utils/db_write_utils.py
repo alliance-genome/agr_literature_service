@@ -1065,7 +1065,7 @@ def add_zfin_corpus_entry_tags(db, reference_id, mod_id, logger):
     add_corpus_entry_tags(db, reference_id, mod_id, logger, "ZFIN")
 
 
-def add_corpus_entry_tags(db, reference_id, mod_id, logger, mod_abbreviation):
+def add_corpus_entry_tags(db, reference_id, mod_id, logger, mod_abbreviation, commit=True):
     """Grant the MOD's corpus-entry workflow tags (ZFIN's two classifiers, SGD's
     manual indexing needed, email extraction needed for the MODs that extract
     emails); a no-op for any other MOD. WB's author-person curation needed (SCRUM-6487) is
@@ -1092,7 +1092,8 @@ def add_corpus_entry_tags(db, reference_id, mod_id, logger, mod_abbreviation):
     so a failure committing propagates to the caller rather than being logged and
     swallowed as it was when the commit sat inside the loop. A failed commit
     leaves the session unusable, so continuing would fail on every subsequent
-    reference anyway.
+    reference anyway. With commit=False the caller commits: post_reference_to_db
+    commits a new reference once, when all of it is loaded (SCRUM-7143).
     """
     added = False
     for _atp_name, atpid, already_entered in CORPUS_ENTRY_TAGS.get(mod_abbreviation, []):
@@ -1120,7 +1121,7 @@ def add_corpus_entry_tags(db, reference_id, mod_id, logger, mod_abbreviation):
                     logger.info(f"{mod_abbreviation} corpus-entry tag already exists: {existing.workflow_tag_id}")
         except Exception as e:
             logger.error(f"Error when adding {mod_abbreviation} corpus-entry tag {atpid}: {e}")
-    if added:
+    if added and commit:
         db.commit()
 
 
@@ -1142,6 +1143,9 @@ def update_mod_reference_types(db_session: Session, reference_id, db_mod_ref_typ
     json_mrt_data: Dict[str, List[str]] = {}
     referenceTypes = set()
     referenceTypesConflict = set()
+    # WB sends "referenceType": null for a paper it has no type for: nothing to add, and the
+    # types already in the database stay (SCRUM-7143)
+    json_mod_ref_types = [x for x in json_mod_ref_types if x.get('source') and x.get('referenceType')]
     meeting_abstract_present = any(x['referenceType'] == 'Meeting_abstract' for x in json_mod_ref_types)
     for mrt in json_mod_ref_types:
         source = mrt['source']

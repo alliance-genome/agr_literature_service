@@ -5,7 +5,7 @@ import pytest
 
 from agr_literature_service.api.models import CrossReferenceModel, ReferenceModel, \
     AuthorModel, ModCorpusAssociationModel, MeshDetailModel, \
-    ModModel, ReferenceRelationModel, ReferenceModReferencetypeAssociationModel
+    ModModel, ReferenceRelationModel, ReferenceModReferencetypeAssociationModel, WorkflowTagModel
 from agr_literature_service.lit_processing.utils.db_read_utils import \
     get_journal_data
 from agr_literature_service.lit_processing.data_ingest import post_reference_to_db
@@ -16,6 +16,18 @@ from agr_literature_service.lit_processing.data_ingest.post_reference_to_db impo
     insert_reference_relations
 from agr_literature_service.lit_processing.tests.mod_populate_load import populate_test_mods
 from ...fixtures import db, populate_test_mod_reference_types # noqa
+
+
+def _one_new_reference(tmp_path, **fields):
+    entry = {"primaryId": "WB:WBPaper00070386", "title": "Unknown", "allianceCategory": "Other",
+             "authors": [{"name": "A B", "firstname": "A", "lastname": "B", "authorRank": 1}],
+             "crossReferences": [{"id": "WB:WBPaper00070386", "pages": ["reference"]}],
+             "MODReferenceTypes": [{"source": "WB", "referenceType": "Journal_article"}],
+             "modCorpusAssociations": [{"modAbbreviation": "WB", "modCorpusSortSource": "dqm_files",
+                                        "corpus": True}], **fields}
+    json_file = tmp_path / "REFERENCE_PUBMOD_WB_1.json"
+    json_file.write_text(json.dumps([entry]))
+    return str(json_file)
 
 
 class TestPostReferenceToDb:
@@ -126,6 +138,80 @@ class TestPostReferenceToDb:
         with pytest.raises(RuntimeError, match="ConnectionError: ID service down"):
             post_reference_to_db.post_references(json_file)
         assert db.query(ReferenceModel).count() == 0
+
+    def test_null_reference_type_does_not_lose_the_paper(self, db, populate_test_mod_reference_types, tmp_path): # noqa
+        """SCRUM-7143: WB sends "referenceType": null for a paper without a type, which the DQM load
+        reads as a missing field."""
+        populate_test_mods()
+        json_file = _one_new_reference(tmp_path, MODReferenceTypes=[{"source": "WB"}])
+        assert len(post_reference_to_db.post_references(json_file)) == 1
+        xref = db.query(CrossReferenceModel).filter_by(curie="WB:WBPaper00070386").one()
+        mca = db.query(ModCorpusAssociationModel).filter_by(reference_id=xref.reference_id).one()
+        assert mca.corpus is True
+        assert db.query(ReferenceModReferencetypeAssociationModel).filter_by(
+            reference_id=xref.reference_id).count() == 0
+
+    def test_a_later_failure_leaves_nothing_and_is_reported(self, db, populate_test_mod_reference_types, # noqa
+                                                            tmp_path, monkeypatch):
+        """SCRUM-7143: the authors and the MOD reference type used to be committed on their own, so the
+        paper stayed without its MOD and the next run skipped it."""
+        populate_test_mods()
+        monkeypatch.setenv("CRON_LOG_STREAM_DIR", str(tmp_path))
+        json_file = _one_new_reference(tmp_path)
+
+        def category_fails(_db, _reference_id):
+            raise KeyError("category")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(post_reference_to_db, "set_reference_category", category_fails)
+            assert post_reference_to_db.post_references(json_file) == []
+        for model in (ReferenceModel, AuthorModel, CrossReferenceModel, ModCorpusAssociationModel,
+                      ReferenceModReferencetypeAssociationModel, WorkflowTagModel):
+            assert db.query(model).count() == 0, model.__name__
+        record = (tmp_path / "2").read_text()
+        assert record.count("\n") == 1 and record.startswith("ABC-REFERENCE-LOAD-FAILED job=")
+        assert "1 new reference(s) not added, first WB:WBPaper00070386: KeyError" in record
+
+        # the next run loads it
+        assert len(post_reference_to_db.post_references(json_file)) == 1
+        db.expire_all()
+        assert db.query(AuthorModel).count() == 1
+        assert db.query(ModCorpusAssociationModel).count() == 1
+        assert db.query(ReferenceModReferencetypeAssociationModel).count() == 1
+
+    @pytest.mark.parametrize("step", ["cross_reference", "mod_reference_type", "mod_corpus_association"])
+    def test_the_database_error_itself_is_reported(self, db, populate_test_mod_reference_types, # noqa
+                                                   tmp_path, monkeypatch, step):
+        """SCRUM-7143: a step that only logged a database error left the session unusable, so the error
+        reported was the PendingRollbackError of the next step."""
+        populate_test_mods()
+        monkeypatch.setenv("CRON_LOG_STREAM_DIR", str(tmp_path))
+        fields = {}
+        if step == "cross_reference":
+            # a paper can only have one WB id
+            fields["crossReferences"] = [{"id": "WB:WBPaper00070386"}, {"id": "WB:WBPaper00070387"},
+                                         {"id": "DOI:10.17912/micropub.biology.002568"}]
+        elif step == "mod_corpus_association":
+            fields["modCorpusAssociations"] = [{"modAbbreviation": "WB", "modCorpusSortSource": "dqm_files",
+                                                "corpus": True}] * 2
+        else:
+            def insert_unknown_type(db_session, _types, _mod, _label, reference_id, commit=True):
+                db_session.add(ReferenceModReferencetypeAssociationModel(reference_id=reference_id,
+                                                                         mod_referencetype_id=-1))
+                db_session.flush()
+            monkeypatch.setattr(post_reference_to_db, "insert_mod_reference_type_into_db", insert_unknown_type)
+
+        assert post_reference_to_db.post_references(_one_new_reference(tmp_path, **fields)) == []
+        record = (tmp_path / "2").read_text()
+        assert "first WB:WBPaper00070386: IntegrityError" in record
+        assert "PendingRollbackError" not in record
+        assert db.query(ReferenceModel).count() == 0
+
+    def test_dry_run_saves_nothing(self, db, populate_test_mod_reference_types, tmp_path): # noqa
+        populate_test_mods()
+        assert len(post_reference_to_db.post_references(_one_new_reference(tmp_path), live_change=False)) == 1
+        for model in (ReferenceModel, AuthorModel, ModCorpusAssociationModel, WorkflowTagModel):
+            assert db.query(model).count() == 0, model.__name__
 
     def test_load_one_reference(self, db, populate_test_mod_reference_types): # noqa
         populate_test_mods()
