@@ -1,7 +1,7 @@
 from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
-from fastapi import APIRouter, Depends, Security
+from fastapi import APIRouter, Depends, HTTPException, Security
 
 from agr_literature_service.api import database
 from agr_literature_service.api.auth import get_authenticated_user, read_auth_bypass
@@ -40,7 +40,15 @@ def search(body: FacetsOptionsSchema,
                                                partial_match=body.partial_match,
                                                tet_nested_facets_values=body.tet_nested_facets_values,
                                                tet_advanced_query=body.tet_advanced_query,
-                                               sort=body.sort)
+                                               sort=body.sort,
+                                               fulltext_scope=body.fulltext_scope,
+                                               fulltext_sources=body.fulltext_sources,
+                                               # full-text passages are for signed-in
+                                               # users only (copyright)
+                                               include_fulltext_passages=user is not None)
         return result
+    except HTTPException as e:
+        # e.g. a sentence search with neither a keyword nor a specific entity
+        return {"error": e.detail}
     except Exception as e:
         return {"error": str(e)}

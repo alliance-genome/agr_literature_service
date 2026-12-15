@@ -29,6 +29,13 @@ class FacetsOptionsSchema(BaseModel):
     # Advanced Topic query builder (SCRUM-6228): an optional AND/OR tree over TET
     # sub-facets. When present it replaces the flat tet_nested_facets_values path.
     tet_advanced_query: Optional[Dict[str, Any]] = None
+    # Full-text search (SCRUM-7110): "metadata" (default), "fulltext" (the text is also
+    # searched in the papers' full text) or "sentence" (the text and the selected
+    # entities must occur in one sentence of the full text).
+    fulltext_scope: Optional[str] = None
+    # The parts of the papers the "fulltext" and "sentence" scopes look in: any of
+    # "main" (the main text) and "supplement" (the supplements); both by default.
+    fulltext_sources: Optional[List[str]] = None
 
     # the tests send "query_field" (singular) and "sort"
     sort: Optional[List[Dict[str, Any]]] = None

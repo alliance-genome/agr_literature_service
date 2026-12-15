@@ -77,6 +77,38 @@ services:
       retries: 12
       start_period: 20s
 
+  # Full-text index (SCRUM-7110), separate from the reference index and not fed
+  # by Debezium. Optional: start it with --profile fulltext and set
+  # FULLTEXT_ELASTICSEARCH_HOST=fulltext_elasticsearch for the api.
+  fulltext_elasticsearch:
+    container_name: agr.literature.${ENV_STATE}.fulltext_es.${COMPOSE_PROJECT_NAME}
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.10.1
+    hostname: fulltext_elasticsearch
+    profiles: ["fulltext"]
+    restart: always
+    environment:
+      - node.name=fulltext-es1
+      - cluster.name=fulltext-es-cluster
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - "ES_JAVA_OPTS=-Xms${FULLTEXT_ES_HEAP:-4g} -Xmx${FULLTEXT_ES_HEAP:-4g}"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - "agr-literature-fulltext-es-data:/usr/share/elasticsearch/data"
+    ports:
+      - "127.0.0.1:${FULLTEXT_ELASTICSEARCH_HOST_PORT:-9204}:9200"
+    networks:
+      - agr-literature
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
   api:
     container_name: agr.literature.${ENV_STATE}.api.server.${COMPOSE_PROJECT_NAME}
     restart: always
@@ -127,6 +159,9 @@ services:
       ELASTICSEARCH_HOST: "${ELASTICSEARCH_HOST}"
       ELASTICSEARCH_PORT: "${ELASTICSEARCH_PORT}"
       ELASTICSEARCH_INDEX: "${ELASTICSEARCH_INDEX}"
+      FULLTEXT_ELASTICSEARCH_HOST: "${FULLTEXT_ELASTICSEARCH_HOST:-}"
+      FULLTEXT_ELASTICSEARCH_PORT: "${FULLTEXT_ELASTICSEARCH_PORT:-9200}"
+      FULLTEXT_ELASTICSEARCH_INDEX: "${FULLTEXT_ELASTICSEARCH_INDEX:-references_fulltext_index}"
       LOG_PATH: "/var/log/automated_scripts/"
       LOG_URL: "${LOG_URL}"
       CRONTAB_EMAIL: "${CRONTAB_EMAIL}"
@@ -283,6 +318,9 @@ services:
       ELASTICSEARCH_HOST: "${ELASTICSEARCH_HOST}"
       ELASTICSEARCH_PORT: "${ELASTICSEARCH_PORT}"
       ELASTICSEARCH_INDEX: "${ELASTICSEARCH_INDEX}"
+      FULLTEXT_ELASTICSEARCH_HOST: "${FULLTEXT_ELASTICSEARCH_HOST:-}"
+      FULLTEXT_ELASTICSEARCH_PORT: "${FULLTEXT_ELASTICSEARCH_PORT:-9200}"
+      FULLTEXT_ELASTICSEARCH_INDEX: "${FULLTEXT_ELASTICSEARCH_INDEX:-references_fulltext_index}"
       API_PORT: "${API_PORT}"
       API_SERVER: "${API_SERVER}"
       ATEAM_API_URL: "${ATEAM_API_URL}"
@@ -718,6 +756,7 @@ volumes:
   agr-literature-pg18-data:
   agr-literature-pgadmin-data:
   agr-literature-es-data:
+  agr-literature-fulltext-es-data:
   agr-logs:
   agr-literature-debezium-status:
   agr-literature-conversion-jobs:
