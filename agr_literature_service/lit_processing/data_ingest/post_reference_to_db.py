@@ -26,12 +26,15 @@ log = logging.getLogger()
 log.setLevel(logging.INFO)
 
 
-def post_references(json_path, live_change=True):  # noqa: C901
+def post_references(json_path, live_change=True, failed_inserts=None):  # noqa: C901
     """Add the new references in the json file(s) and return their curies.
 
     A reference that cannot be inserted is rolled back and the others are still
-    added. RuntimeError is raised at the end with the first original error, so
-    the calling job fails and the papers are tried again on its next run."""
+    added. The failure is raised at the end (see raise_failed_inserts), so the
+    calling job fails and the papers are tried again on its next run. A caller
+    with work to do for the papers that were added passes a list as
+    failed_inserts: the (primaryId, error) pairs are appended to it instead, and
+    the caller calls raise_failed_inserts when it is done."""
 
     db_session = create_postgres_session(False)
 
@@ -55,12 +58,17 @@ def post_references(json_path, live_change=True):  # noqa: C901
     log.info("Reading json data and loading data into database...")
 
     new_ref_curies = []
-    failed_inserts = []
+    raise_at_end = failed_inserts is None
+    if failed_inserts is None:
+        failed_inserts = []
     for json_file in sorted(files_to_process):
         if not path.exists(json_file):
             continue
         f = open(json_file)
         json_data = json.load(f)
+        # papers that failed in an earlier call with the same list are tried again here
+        tried_again = {set_primaryId(entry) for entry in json_data}
+        failed_inserts[:] = [failed for failed in failed_inserts if failed[0] not in tried_again]
         newly_added_curies, newly_failed_inserts = read_data_and_load_references(
             db_session, json_data, journal_to_resource_id, doi_to_reference_id,
             mod_to_mod_id, live_change)
@@ -68,14 +76,29 @@ def post_references(json_path, live_change=True):  # noqa: C901
         failed_inserts.extend(newly_failed_inserts)
     db_session.commit()
     db_session.close()
-    if failed_inserts:
-        primaryId, error = failed_inserts[0]
-        # the first two lines of a database error are the message and its DETAIL; the rest is SQL
-        reason = " ".join(str(error).splitlines()[:2])
-        raise RuntimeError(f"{len(failed_inserts)} new reference(s) not added, first {primaryId}: "
-                           f"{type(error).__name__}: {reason}") from error
+    if raise_at_end:
+        raise_failed_inserts(failed_inserts)
     log.info("DONE!\n\n")
     return new_ref_curies
+
+
+def raise_failed_inserts(failed_inserts):
+    """Raise RuntimeError with the number of failures and the first original error, if there are any."""
+
+    if not failed_inserts:
+        return
+    primaryId, error = failed_inserts[0]
+    # the first two lines of a database error are the message and its DETAIL; the rest is SQL
+    reason = " ".join(str(error).splitlines()[:2])
+    raise RuntimeError(f"{len(failed_inserts)} new reference(s) not added, first {primaryId}: "
+                       f"{type(error).__name__}: {reason}") from error
+
+
+def without_failed_inserts(pmids, failed_inserts):
+    """The pmids (without the PMID: prefix) that are not in failed_inserts, in the same order."""
+
+    failed_ids = {primaryId for primaryId, _ in failed_inserts}
+    return [pmid for pmid in pmids if f"PMID:{pmid}" not in failed_ids]
 
 
 def read_data_and_load_references(db_session, json_data, journal_to_resource_id, doi_to_reference_id, mod_to_mod_id, live_change):

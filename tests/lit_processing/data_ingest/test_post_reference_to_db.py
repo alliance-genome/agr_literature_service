@@ -83,6 +83,30 @@ class TestPostReferenceToDb:
         added = {x.curie for x in db.query(CrossReferenceModel).filter_by(curie_prefix="PMID")}
         assert added == set(primary_ids[1:])
 
+    def test_failures_are_collected_and_dropped_when_a_retry_succeeds(self, db, monkeypatch): # noqa
+        """The caller finishes its own steps first, then raises. A paper that fails for one MOD
+        and is added for the next one in the same run is not a failure."""
+        populate_test_mods()
+        db.add(ReferenceModel(curie="AGRKB:101000000000900", title="holds the curie", category="Other"))
+        db.commit()
+        json_file = path.join(path.dirname(path.abspath(__file__)), "../sample_data",
+                              "sanitized_references", "REFERENCE_PUBMED_ZFIN.json")
+        primary_ids = [set_primaryId(entry) for entry in json.load(open(json_file))]
+        new_curies = iter(f"AGRKB:101000000000{n}" for n in range(900, 910))
+        monkeypatch.setattr(post_reference_to_db, "get_next_reference_curie", lambda _db: next(new_curies))
+
+        failed_inserts = [("PMID:1", ValueError("from another file"))]
+        added = post_reference_to_db.post_references(json_file, failed_inserts=failed_inserts)
+        assert len(added) == len(primary_ids) - 1
+        assert [primary_id for primary_id, _ in failed_inserts] == ["PMID:1", primary_ids[0]]
+        pmids = [primary_id.replace("PMID:", "") for primary_id in primary_ids]
+        assert post_reference_to_db.without_failed_inserts(pmids, failed_inserts) == pmids[1:]
+
+        assert len(post_reference_to_db.post_references(json_file, failed_inserts=failed_inserts)) == 1
+        assert [primary_id for primary_id, _ in failed_inserts] == ["PMID:1"]
+        with pytest.raises(RuntimeError, match="1 new reference.* first PMID:1: ValueError: from another file"):
+            post_reference_to_db.raise_failed_inserts(failed_inserts)
+
     def test_failure_outside_the_database_is_raised_too(self, db, monkeypatch): # noqa
         """The ID service being down used to end the load early and report success."""
         populate_test_mods()

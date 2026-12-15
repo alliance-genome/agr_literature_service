@@ -19,7 +19,7 @@ import argparse
 import logging
 import time
 from os import environ, path
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 from dotenv import load_dotenv
@@ -38,6 +38,7 @@ from agr_literature_service.lit_processing.utils.db_read_utils import (
     get_pmids_with_obsolete_mod_curie,
     retrieve_all_pmids,
 )
+from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import raise_failed_inserts
 from agr_literature_service.lit_processing.utils.report_utils import send_report
 from agr_literature_service.lit_processing.utils.sqlalchemy_utils import create_postgres_session
 from agr_literature_service.lit_processing.utils.tmp_files_utils import init_tmp_dir
@@ -245,11 +246,13 @@ def build_report_message(pmid_to_complexes: Dict[str, Set[str]], failed_complexe
     return message
 
 
-def load_complex_papers(dry_run: bool = False) -> str:  # pragma: no cover
+def load_complex_papers(dry_run: bool = False,  # pragma: no cover
+                        failed_inserts: Optional[List] = None) -> str:
     """
     Put every paper the Complex Portal cites for a yeast complex, and that
     SGD has no association with yet, on SGD's needs-review list. With
-    dry_run, report what would change and write nothing.
+    dry_run, report what would change and write nothing. Papers that could not
+    be added go into failed_inserts (see post_references).
 
     Returns:
         HTML report message
@@ -285,7 +288,7 @@ def load_complex_papers(dry_run: bool = False) -> str:  # pragma: no cover
         pmids_loaded: Set[str] = set()
         if pmids_to_load:
             clean_up_tmp_directories([xml_path, json_path])
-            pmids_loaded = load_sgd_new_papers(db_session, pmids_to_load)
+            pmids_loaded = load_sgd_new_papers(db_session, pmids_to_load, failed_inserts)
             pmids_not_loaded |= pmids_to_load - pmids_loaded
         pmids_added_existing = add_to_sgd_needs_review(db_session, groups["not_associated"])
         pmids_added_new = add_to_sgd_needs_review(db_session, pmids_loaded)
@@ -305,8 +308,10 @@ if __name__ == "__main__":  # pragma: no cover
                         help="Do not send the Slack report; log it instead")
     args = parser.parse_args()
 
-    report = load_complex_papers(dry_run=args.dry_run)
+    failed_inserts: List = []
+    report = load_complex_papers(dry_run=args.dry_run, failed_inserts=failed_inserts)
     if args.no_slack:
         logger.info(report)
     else:
         send_report(REPORT_SUBJECT, report)
+    raise_failed_inserts(failed_inserts)
