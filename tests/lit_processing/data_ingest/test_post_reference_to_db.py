@@ -1,11 +1,14 @@
 import json
 from os import path
 
+import pytest
+
 from agr_literature_service.api.models import CrossReferenceModel, ReferenceModel, \
     AuthorModel, ModCorpusAssociationModel, MeshDetailModel, \
     ModModel, ReferenceRelationModel, ReferenceModReferencetypeAssociationModel
 from agr_literature_service.lit_processing.utils.db_read_utils import \
     get_journal_data
+from agr_literature_service.lit_processing.data_ingest import post_reference_to_db
 from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import \
     insert_reference, insert_authors, insert_cross_references, get_doi_data, \
     set_primaryId, insert_mesh_terms, insert_mod_reference_types, \
@@ -58,6 +61,41 @@ class TestPostReferenceToDb:
         assert cc.reference_id_from == reference_id
         assert cc.reference_id_to == refs[1].reference_id
         assert cc.reference_relation_type == 'RepublishedFrom'
+
+    def test_failed_insert_does_not_stop_the_others(self, db, monkeypatch): # noqa
+        """SCRUM-7142: the ID service hands out a curie that is already used."""
+        populate_test_mods()
+        db.add(ReferenceModel(curie="AGRKB:101000000000900", title="holds the curie", category="Other"))
+        db.commit()
+        json_file = path.join(path.dirname(path.abspath(__file__)), "../sample_data",
+                              "sanitized_references", "REFERENCE_PUBMED_ZFIN.json")
+        primary_ids = [set_primaryId(entry) for entry in json.load(open(json_file))]
+        new_curies = iter(f"AGRKB:101000000000{n}" for n in range(900, 900 + len(primary_ids)))
+        monkeypatch.setattr(post_reference_to_db, "get_next_reference_curie", lambda _db: next(new_curies))
+
+        with pytest.raises(RuntimeError) as raised:
+            post_reference_to_db.post_references(json_file)
+
+        message = str(raised.value)
+        assert message.startswith(f"1 new reference(s) not added, first {primary_ids[0]}: IntegrityError")
+        assert "ix_reference_curie" in message and "AGRKB:101000000000900" in message
+        assert "INSERT INTO" not in message
+        added = {x.curie for x in db.query(CrossReferenceModel).filter_by(curie_prefix="PMID")}
+        assert added == set(primary_ids[1:])
+
+    def test_failure_outside_the_database_is_raised_too(self, db, monkeypatch): # noqa
+        """The ID service being down used to end the load early and report success."""
+        populate_test_mods()
+        json_file = path.join(path.dirname(path.abspath(__file__)), "../sample_data",
+                              "sanitized_references", "REFERENCE_PUBMED_ZFIN.json")
+
+        def id_service_down(_db):
+            raise ConnectionError("ID service down")
+
+        monkeypatch.setattr(post_reference_to_db, "get_next_reference_curie", id_service_down)
+        with pytest.raises(RuntimeError, match="ConnectionError: ID service down"):
+            post_reference_to_db.post_references(json_file)
+        assert db.query(ReferenceModel).count() == 0
 
     def test_load_one_reference(self, db, populate_test_mod_reference_types): # noqa
         populate_test_mods()

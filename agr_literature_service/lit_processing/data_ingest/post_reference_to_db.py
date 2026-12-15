@@ -27,6 +27,11 @@ log.setLevel(logging.INFO)
 
 
 def post_references(json_path, live_change=True):  # noqa: C901
+    """Add the new references in the json file(s) and return their curies.
+
+    A reference that cannot be inserted is rolled back and the others are still
+    added. RuntimeError is raised at the end with the first original error, so
+    the calling job fails and the papers are tried again on its next run."""
 
     db_session = create_postgres_session(False)
 
@@ -50,26 +55,34 @@ def post_references(json_path, live_change=True):  # noqa: C901
     log.info("Reading json data and loading data into database...")
 
     new_ref_curies = []
+    failed_inserts = []
     for json_file in sorted(files_to_process):
         if not path.exists(json_file):
             continue
         f = open(json_file)
         json_data = json.load(f)
-        newly_added_curies = read_data_and_load_references(db_session, json_data,
-                                                           journal_to_resource_id,
-                                                           doi_to_reference_id,
-                                                           mod_to_mod_id, live_change)
-        if newly_added_curies:
-            new_ref_curies.extend(newly_added_curies)
+        newly_added_curies, newly_failed_inserts = read_data_and_load_references(
+            db_session, json_data, journal_to_resource_id, doi_to_reference_id,
+            mod_to_mod_id, live_change)
+        new_ref_curies.extend(newly_added_curies)
+        failed_inserts.extend(newly_failed_inserts)
     db_session.commit()
     db_session.close()
+    if failed_inserts:
+        primaryId, error = failed_inserts[0]
+        # the first two lines of a database error are the message and its DETAIL; the rest is SQL
+        reason = " ".join(str(error).splitlines()[:2])
+        raise RuntimeError(f"{len(failed_inserts)} new reference(s) not added, first {primaryId}: "
+                           f"{type(error).__name__}: {reason}") from error
     log.info("DONE!\n\n")
     return new_ref_curies
 
 
 def read_data_and_load_references(db_session, json_data, journal_to_resource_id, doi_to_reference_id, mod_to_mod_id, live_change):
+    """Return the curies added and a (primaryId, error) pair for each reference that could not be inserted."""
 
     new_ref_curies = []
+    failed_inserts = []
     for entry in json_data:
 
         primaryId = set_primaryId(entry)
@@ -96,12 +109,13 @@ def read_data_and_load_references(db_session, json_data, journal_to_resource_id,
                    entry.get('publicationStatus') == 'aheadofprint':
                     continue
 
-            reference_id, curie = insert_reference(db_session, primaryId, journal_to_resource_id, entry)
-            # new_ref_curies.append(curie)
-
-            if reference_id is None:
-                log.info(primaryId + ": Error loading reference table")
-                return
+            try:
+                reference_id, curie = insert_reference(db_session, primaryId, journal_to_resource_id, entry)
+            except Exception as e:
+                # without the rollback every later query raises PendingRollbackError (SCRUM-7142)
+                db_session.rollback()
+                failed_inserts.append((primaryId, e))
+                continue
 
             log.info(primaryId + ": reference_id = " + str(reference_id))
 
@@ -149,7 +163,7 @@ def read_data_and_load_references(db_session, json_data, journal_to_resource_id,
         except Exception as e:
             log.info("An error occurred when adding the new reference into database for primaryId = " + primaryId + " " + str(e))
             db_session.rollback()
-    return new_ref_curies
+    return new_ref_curies, failed_inserts
 
 
 def insert_mod_corpus_associations(db_session, primaryId, reference_id, mod_to_mod_id, mod_corpus_associations_from_json):
@@ -414,7 +428,8 @@ def insert_reference(db_session, primaryId, journal_to_resource_id, entry):
         x = db_session.query(ReferenceModel).filter_by(reference_id=x.reference_id).one_or_none()
 
     except Exception as e:
-        log.info(primaryId + ": INSERT REFERENCE failed " + str(e))
+        log.error(primaryId + ": INSERT REFERENCE failed " + str(e))
+        raise
 
     return reference_id, curie
 
