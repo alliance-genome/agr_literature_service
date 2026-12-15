@@ -210,10 +210,12 @@ def reconcile(db, sgd_mod_id: int, papers: List[Dict], apply: bool = True) -> Di
     return results
 
 
-def load_new_pmids(db, pmids: Set[str]) -> Set[str]:  # pragma: no cover
+def load_new_pmids(db, pmids: Set[str], failed_inserts: List) -> Set[str]:  # pragma: no cover
     """Load PMIDs from PubMed the way the interaction loader does. Returns the
-    PMIDs that were loaded (an obsolete or unknown PMID is not)."""
-    from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references
+    PMIDs that were loaded (an obsolete or unknown PMID is not). Papers that
+    could not be added go into failed_inserts (see post_references)."""
+    from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references, \
+        without_failed_inserts
     from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.get_pubmed_xml import download_pubmed_xml
     from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.pubmed_search_new_references import \
         add_md5sum_to_database
@@ -232,8 +234,9 @@ def load_new_pmids(db, pmids: Set[str]) -> Set[str]:  # pragma: no cover
     download_pubmed_xml(numbers)
     generate_json(numbers, [])
     sanitize_pubmed_json_list(numbers, [{}])
-    post_references(base_path + "sanitized_reference_json/REFERENCE_PUBMED_PMID.json")
-    loaded = {p for p in numbers if path.exists(xml_path + p + ".xml")}
+    post_references(base_path + "sanitized_reference_json/REFERENCE_PUBMED_PMID.json",
+                    failed_inserts=failed_inserts)
+    loaded = {p for p in without_failed_inserts(numbers, failed_inserts) if path.exists(xml_path + p + ".xml")}
     if environ.get("ENV_STATE") == "prod":
         for pmid in loaded:
             upload_xml_file_to_s3(pmid, "latest")
@@ -267,11 +270,12 @@ def load_sgd_created_references(days: int = 2, dry_run: bool = False, send: bool
         sgd_mod_id = db.query(ModModel.mod_id).filter(ModModel.abbreviation == "SGD").scalar()
         results = reconcile(db, sgd_mod_id, papers, apply=not dry_run)
 
+        failed_inserts: List = []
         new_pmids = set(results.pop(NEW_PMID, []))
         if new_pmids and dry_run:
             results[NEW_PMID] = sorted(new_pmids)
         elif new_pmids:
-            loaded = load_new_pmids(db, new_pmids)
+            loaded = load_new_pmids(db, new_pmids, failed_inserts)
             results[NOT_LOADED].extend(sorted(new_pmids - loaded))
             again = reconcile(db, sgd_mod_id, [p for p in papers if p.get("pmid") in loaded])
             for outcome, details in again.items():
@@ -282,6 +286,9 @@ def load_sgd_created_references(days: int = 2, dry_run: bool = False, send: bool
         if send:
             from agr_literature_service.lit_processing.utils.report_utils import send_report
             send_report("SGD-created papers loaded into ABC", compose_report(days, len(papers), results, dry_run))
+        if failed_inserts:
+            from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import raise_failed_inserts
+            raise_failed_inserts(failed_inserts)
         return results
     finally:
         db.close()

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List, Literal, Optional
+from typing import List, Literal, Optional, TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .base_schemas import AuditedObjectModelSchema
@@ -13,6 +13,11 @@ from .laboratory_allele_designation_schemas import (
     LaboratoryAlleleDesignationSchemaRelated,
 )
 from .laboratory_person_schemas import LaboratoryPersonSchemaRelated
+
+if TYPE_CHECKING:
+    # Typing only, as in laboratory_person_schemas: the country forward reference is
+    # resolved by laboratory_person_crud's model_rebuild() (schemas<->crud import cycle).
+    from agr_literature_service.api.crud.vocabulary_crud import VocabularyTermRefSchema
 
 # Controlled vocabularies enforced at the API (Pydantic) layer only — no DB constraint.
 LaboratoryStatus = Literal["active", "closed", "unknown"]
@@ -34,7 +39,7 @@ class LaboratorySchemaPost(BaseModel):
     city: Optional[str] = None
     state: Optional[str] = None
     postal_code: Optional[str] = None
-    country: Optional[str] = None
+    country: Optional[int] = None   # a "country" vocabulary term id
     street_address: Optional[str] = None
     email: Optional[List[str]] = None
     email_visibility: EmailVisibility = "not_shown"
@@ -75,7 +80,7 @@ class LaboratorySchemaUpdate(BaseModel):
     city: Optional[str] = None
     state: Optional[str] = None
     postal_code: Optional[str] = None
-    country: Optional[str] = None
+    country: Optional[int] = None   # a "country" vocabulary term id
     street_address: Optional[str] = None
     email: Optional[List[str]] = None
     # All fields optional (omit = leave unchanged). Pin the Swagger example to the
@@ -105,7 +110,7 @@ class LaboratorySchemaShow(AuditedObjectModelSchema):
     city: Optional[str] = None
     state: Optional[str] = None
     postal_code: Optional[str] = None
-    country: Optional[str] = None
+    country: Optional[VocabularyTermRefSchema] = None
     street_address: Optional[str] = None
     email: Optional[List[str]] = None
     email_visibility: Optional[str] = None

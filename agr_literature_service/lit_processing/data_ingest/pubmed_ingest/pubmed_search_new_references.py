@@ -15,7 +15,8 @@ from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.xml_to_json
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.sanitize_pubmed_json import sanitize_pubmed_json_list
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.pubmed_update_references_single_mod import \
     refresh_pmids_from_pubmed
-from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references
+from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references, \
+    raise_failed_inserts, without_failed_inserts
 from agr_literature_service.lit_processing.utils.s3_utils import upload_xml_file_to_s3
 from agr_literature_service.lit_processing.data_ingest.utils.db_write_utils import \
     check_handle_duplicate, add_mca_to_existing_references, mark_false_positive_papers_as_out_of_corpus, \
@@ -456,6 +457,7 @@ def query_mods(input_mod, reldate):  # noqa: C901
     log_url = None
     bad_date_published = []  # type: List
     failed_mods = []
+    failed_inserts = []  # type: List
 
     exclude_pmids = get_pmids_from_exclude_list()
 
@@ -586,7 +588,8 @@ def query_mods(input_mod, reldate):  # noqa: C901
         json_filepath = base_path + 'sanitized_reference_json/REFERENCE_PUBMED_PMID.json'
         # process_results = post_references(json_filepath, 'no_file_check')
         # logger.info(process_results)
-        post_references(json_filepath)
+        post_references(json_filepath, failed_inserts=failed_inserts)
+        pmids_to_process = without_failed_inserts(pmids_to_process, failed_inserts)
         # upload each processed json file to s3
         for pmid in pmids_to_process:
             # logger.info(f"upload {pmid} to s3")
@@ -611,6 +614,7 @@ def query_mods(input_mod, reldate):  # noqa: C901
     # logger.info(pmids_posted)
     # post_comments_corrections(list(pmids_posted))
     db_session.close()
+    raise_failed_inserts(failed_inserts)
     logger.info("end query_mods")
 
 

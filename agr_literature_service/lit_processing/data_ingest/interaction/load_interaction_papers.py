@@ -2,7 +2,7 @@ import argparse
 import logging
 import gzip
 import re
-from typing import Dict, Set
+from typing import Dict, List, Set
 from os import environ, path
 from dotenv import load_dotenv
 from agr_literature_service.lit_processing.utils.sqlalchemy_utils import create_postgres_session
@@ -14,7 +14,8 @@ from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.xml_to_json
 from agr_literature_service.lit_processing.utils.db_read_utils import retrieve_all_pmids, get_mod_papers
 from agr_literature_service.api.schemas import ModCorpusSortSourceType
 from agr_literature_service.lit_processing.utils.report_utils import send_report
-from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references
+from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references, \
+    raise_failed_inserts, without_failed_inserts
 from agr_literature_service.lit_processing.utils.s3_utils import upload_xml_file_to_s3
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.pubmed_search_new_references \
     import add_md5sum_to_database
@@ -81,7 +82,7 @@ def append_curation_status_message(message, result):
     return message
 
 
-def load_data(datasetName, dataType, full_obsolete_set, message):
+def load_data(datasetName, dataType, full_obsolete_set, message, failed_inserts=None):
 
     if not has_interactions.get(dataType) or datasetName not in has_interactions[dataType]:
         logger.error(f"We don't have {dataType} interaction data for {datasetName}")
@@ -134,10 +135,10 @@ def load_data(datasetName, dataType, full_obsolete_set, message):
     sanitize_pubmed_json_list(new_pmids, [inject_object])
 
     json_filepath = base_path + 'sanitized_reference_json/REFERENCE_PUBMED_PMID.json'
-    post_references(json_filepath)
+    post_references(json_filepath, failed_inserts=failed_inserts)
 
     pmids_loaded = set()
-    for pmid in new_pmids:
+    for pmid in without_failed_inserts(new_pmids, failed_inserts or []):
         if path.exists(xml_path + pmid + ".xml"):
             pmids_loaded.add(pmid)
             if environ.get('ENV_STATE') and environ['ENV_STATE'] == 'prod':
@@ -346,16 +347,16 @@ def check_pmids_and_compose_message(db_session, datasetName, file_name, all_pmid
     return message
 
 
-def load_all(full_obsolete_set, message):
+def load_all(full_obsolete_set, message, failed_inserts=None):
 
     combined_dataset_list = has_interactions["GEN"] + has_interactions["MOL"]
     unique_dataset_set = list(set(combined_dataset_list))
     unique_dataset_set.sort()
     for datasetName in unique_dataset_set:
         if datasetName in has_interactions["GEN"]:
-            message = load_data(datasetName, "GEN", full_obsolete_set, message)
+            message = load_data(datasetName, "GEN", full_obsolete_set, message, failed_inserts)
         if datasetName in has_interactions["MOL"]:
-            message = load_data(datasetName, "MOL", full_obsolete_set, message)
+            message = load_data(datasetName, "MOL", full_obsolete_set, message, failed_inserts)
 
     return message
 
@@ -389,19 +390,21 @@ if __name__ == "__main__":
 
     message = ''
     full_obsolete_set: Set[str] = set()
+    failed_inserts: List = []
     if args.all:
-        message = load_all(full_obsolete_set, message)
+        message = load_all(full_obsolete_set, message, failed_inserts)
     elif args.datasetName and args.type:
-        message = load_data(args.datasetName, args.type, full_obsolete_set, message)
+        message = load_data(args.datasetName, args.type, full_obsolete_set, message, failed_inserts)
     elif args.datasetName:
         types = ['GEN', 'MOL']
         for type in types:
             if args.datasetName in has_interactions[type]:
-                message = load_data(args.datasetName, type, full_obsolete_set, message)
+                message = load_data(args.datasetName, type, full_obsolete_set, message, failed_inserts)
     elif args.type:
         for datasetName in has_interactions[args.type]:
-            message = load_data(datasetName, args.type, full_obsolete_set, message)
+            message = load_data(datasetName, args.type, full_obsolete_set, message, failed_inserts)
     else:
-        message = load_all(full_obsolete_set, message)
+        message = load_all(full_obsolete_set, message, failed_inserts)
 
     send_slack_report(message, full_obsolete_set)
+    raise_failed_inserts(failed_inserts)

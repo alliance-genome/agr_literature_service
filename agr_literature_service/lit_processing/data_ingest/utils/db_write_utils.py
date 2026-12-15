@@ -193,14 +193,13 @@ def change_mod_curie_status(db_session: Session, mod, mod_curie_set, mod_curie_t
     if mod == 'XB':
         curie_prefix = "Xenbase"
 
-    mod_reference_id_set = set()
     mod_curie_set_in_db = set()
     problematic = []
 
-    # Use a dictionary for activations to ensure we only try to
-    # activate ONE record per unique CURIE string.
+    # curie -> the reference whose (only, obsolete) row for that curie is to be made current
     activations_map = {}
     to_obsolete = []
+    rows_by_curie: Dict[str, List[CrossReferenceModel]] = {}
 
     # 1. Categorize all changes
     # Use a list for the initial query to avoid session state issues
@@ -211,20 +210,23 @@ def change_mod_curie_status(db_session: Session, mod, mod_curie_set, mod_curie_t
             continue
 
         if x.curie in mod_curie_set:
-            mod_reference_id_set.add(x.reference_id)
             mod_curie_set_in_db.add(x.curie)
-
-            # If this record is currently obsolete but should be active
-            if x.is_obsolete is True:
-                # This ensures if multiple rows exist for the same curie,
-                # only the last one found in the loop is targeted for activation.
-                activations_map[x.curie] = x.reference_id
+            rows_by_curie.setdefault(x.curie, []).append(x)
 
         elif x.is_obsolete is False:
             # If it's active in DB but NOT in our new set, mark for obsolescence
             if _is_prepublication_pipeline(db_session, x.reference_id):
                 continue
             to_obsolete.append((x.curie, x.reference_id))
+
+    for curie, rows in rows_by_curie.items():
+        if len(rows) > 1:
+            # One MOD ID on more than one reference: fix_problematic_mod_curies keeps it on the
+            # reference with the PMID the MOD sent. Making the obsolete row current here instead
+            # swapped the ID (and the corpus flag) between the references on every run (SCRUM-7137).
+            problematic.append(curie)
+        elif rows[0].is_obsolete is True:
+            activations_map[curie] = rows[0].reference_id
 
     # 2. PHASE 1: Obsolete records first
     # This "clears the deck" for the unique index idx_curie
@@ -264,18 +266,8 @@ def change_mod_curie_status(db_session: Session, mod, mod_curie_set, mod_curie_t
 
     for curie, ref_id in to_activate:
         try:
-            # CRITICAL SAFETY: Before activating this specific row,
-            # force-obsolete ANY other row that might be active for this curie.
-            # This handles "squatter" rows not caught in Phase 1.
-            db_session.query(CrossReferenceModel).filter(
-                CrossReferenceModel.curie == curie,
-                CrossReferenceModel.is_obsolete.is_(false()),
-                CrossReferenceModel.reference_id != ref_id
-            ).update({"is_obsolete": True}, synchronize_session='fetch')
-
-            db_session.flush()
-
-            # Now activate the specific target record
+            # the curie has no other row under this prefix (those go to fix_problematic_mod_curies);
+            # if the unique index still refuses, it is handled there as well
             target = db_session.query(CrossReferenceModel).filter_by(
                 curie=curie, reference_id=ref_id, curie_prefix=curie_prefix
             ).one_or_none()
@@ -297,6 +289,18 @@ def change_mod_curie_status(db_session: Session, mod, mod_curie_set, mod_curie_t
 
     mod_id = _get_mod_id_by_mod(db_session, mod)
     mod_curies_not_in_db = mod_curie_set - mod_curie_set_in_db
+
+    # Only the references that now hold a current row for a curie the MOD sent go into the
+    # corpus: a reference with an obsolete row for it would be moved in here and straight back
+    # out by move_obsolete_papers_out_of_corpus on every run.
+    mod_reference_id_set = {
+        ref_id for curie, ref_id in db_session.query(
+            CrossReferenceModel.curie, CrossReferenceModel.reference_id).filter(
+                CrossReferenceModel.curie_prefix == curie_prefix,
+                CrossReferenceModel.is_obsolete.is_(false()),
+                CrossReferenceModel.reference_id.isnot(None)).all()
+        if curie in mod_curie_set
+    }
 
     if logger:
         logger.info("Moving mod papers into corpus...")
@@ -402,12 +406,8 @@ def fix_problematic_mod_curies(db_session: Session, mod: str, problematic_curies
             if keeper is None:
                 keeper = next((r for r in rows if r.is_obsolete), rows[0])
 
-            # Re-point keeper to target & activate
-            keeper.reference_id = target_ref_id  # type: ignore
-            keeper.is_obsolete = False  # type: ignore
-            db_session.add(keeper)
-
-            # Obsolete all other rows for this curie (respect prepub)
+            # Obsolete all other rows for this curie (respect prepub), and flush that first so
+            # the unique index on current curies never sees two current rows
             for r in rows:
                 if r is keeper:
                     continue
@@ -417,6 +417,12 @@ def fix_problematic_mod_curies(db_session: Session, mod: str, problematic_curies
                         continue
                     r.is_obsolete = True
                     db_session.add(r)
+            db_session.flush()
+
+            # Re-point keeper to target & activate
+            keeper.reference_id = target_ref_id  # type: ignore
+            keeper.is_obsolete = False  # type: ignore
+            db_session.add(keeper)
 
             db_session.commit()
             if logger:
@@ -1059,7 +1065,7 @@ def add_zfin_corpus_entry_tags(db, reference_id, mod_id, logger):
     add_corpus_entry_tags(db, reference_id, mod_id, logger, "ZFIN")
 
 
-def add_corpus_entry_tags(db, reference_id, mod_id, logger, mod_abbreviation):
+def add_corpus_entry_tags(db, reference_id, mod_id, logger, mod_abbreviation, commit=True):
     """Grant the MOD's corpus-entry workflow tags (ZFIN's two classifiers, SGD's
     manual indexing needed, email extraction needed for the MODs that extract
     emails); a no-op for any other MOD. WB's author-person curation needed (SCRUM-6487) is
@@ -1086,7 +1092,8 @@ def add_corpus_entry_tags(db, reference_id, mod_id, logger, mod_abbreviation):
     so a failure committing propagates to the caller rather than being logged and
     swallowed as it was when the commit sat inside the loop. A failed commit
     leaves the session unusable, so continuing would fail on every subsequent
-    reference anyway.
+    reference anyway. With commit=False the caller commits: post_reference_to_db
+    commits a new reference once, when all of it is loaded (SCRUM-7143).
     """
     added = False
     for _atp_name, atpid, already_entered in CORPUS_ENTRY_TAGS.get(mod_abbreviation, []):
@@ -1114,7 +1121,7 @@ def add_corpus_entry_tags(db, reference_id, mod_id, logger, mod_abbreviation):
                     logger.info(f"{mod_abbreviation} corpus-entry tag already exists: {existing.workflow_tag_id}")
         except Exception as e:
             logger.error(f"Error when adding {mod_abbreviation} corpus-entry tag {atpid}: {e}")
-    if added:
+    if added and commit:
         db.commit()
 
 
@@ -1136,6 +1143,9 @@ def update_mod_reference_types(db_session: Session, reference_id, db_mod_ref_typ
     json_mrt_data: Dict[str, List[str]] = {}
     referenceTypes = set()
     referenceTypesConflict = set()
+    # WB sends "referenceType": null for a paper it has no type for: nothing to add, and the
+    # types already in the database stay (SCRUM-7143)
+    json_mod_ref_types = [x for x in json_mod_ref_types if x.get('source') and x.get('referenceType')]
     meeting_abstract_present = any(x['referenceType'] == 'Meeting_abstract' for x in json_mod_ref_types)
     for mrt in json_mod_ref_types:
         source = mrt['source']
