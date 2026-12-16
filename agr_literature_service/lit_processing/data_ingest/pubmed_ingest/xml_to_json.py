@@ -10,7 +10,7 @@ from agr_literature_service.lit_processing.data_ingest.dqm_ingest.utils.md5sum_u
 from agr_literature_service.lit_processing.data_ingest.utils.file_processing_utils import write_json
 from agr_literature_service.lit_processing.data_ingest.utils.date_utils import month_name_to_number_string
 from agr_literature_service.lit_processing.data_ingest.utils.date_utils import parse_date
-from agr_literature_service.lit_processing.utils.marc_language_codes import language_name
+from agr_literature_service.lit_processing.utils.marc_language_codes import language_name, language_names
 from agr_literature_service.lit_processing.data_ingest.utils.author_email_utils import (
     assign_author_emails,
     strip_emails_from_affiliations,
@@ -650,6 +650,7 @@ def generate_json(pmids, previous_pmids, not_found_xml=None, base_dir=base_path)
             plain_abstract = " ".join(plain_abstract_list)
             if plain_abstract != '':           # e.g. 32338603 has plain abstract
                 data_dict['plainLanguageAbstract'] = html.unescape(re.sub(r'\s+', ' ', plain_abstract))
+            lang_abstract_list = language_names(lang_abstract_list)  # codes -> names (SCRUM-7042)
             if len(lang_abstract_list) > 0:    # e.g. 30160698 has fre and spa
                 data_dict['pubmedAbstractLanguages'] = lang_abstract_list
             if main_abstract != '':
