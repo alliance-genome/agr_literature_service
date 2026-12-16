@@ -224,7 +224,6 @@ def search_references(
             "language.keyword": {
                 "terms": {
                     "field": "language.keyword",
-                    "min_doc_count": 0,
                     "size": facets_limits.get("language.keyword", 10)
                 }
             },
