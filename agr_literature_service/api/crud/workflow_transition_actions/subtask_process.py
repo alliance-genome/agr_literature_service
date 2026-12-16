@@ -186,8 +186,8 @@ def sub_task_complete(db: Session, current_workflow_tag_db_obj: WorkflowTagModel
     # the main task's status.
     if not cur:
         main_status_obj.workflow_tag_id = jobs_types[checktype]['complete']
-        # When any first pass curation prerequisite (entity extraction / reference /
-        # curation classification) rolls up to complete, re-check whether "first pass
+        # When a first pass curation prerequisite (entity extraction / reference
+        # classification) rolls up to complete, re-check whether "first pass
         # curation TBD" should be seeded (FlyBase only, order-independent -- whichever
         # prerequisite finishes last triggers it). See SCRUM-5478. Local import avoids a
         # circular import.

@@ -473,15 +473,14 @@ class TestWorkflowTagAutomation:
            load_name_to_atp_and_relationships_mock)
     def test_first_pass_curation_tbd_set_on_entity_extraction_rollup(self, db, auth_headers, test_reference):  # noqa
         """When the last extraction subtask completes and entity extraction rolls up to
-        complete (via sub_task_complete), and reference + curation classification are
-        already complete, first pass curation TBD (ATP:0000371) is seeded for FB."""
+        complete (via sub_task_complete), and reference classification is already complete,
+        first pass curation TBD (ATP:0000371) is seeded for FB."""
         load_name_to_atp_and_relationships_mock()
         fb = _get_or_create_fb_mod(db)
         reference = db.query(ReferenceModel).filter(ReferenceModel.curie == test_reference.new_ref_curie).one()
-        # main entity extraction in progress + the other two prerequisite completes
+        # main entity extraction in progress + the other prerequisite complete
         db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000190'))
         db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000169'))
-        db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000312'))
         subtask = WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000214')
         db.add(subtask)
         db.commit()
@@ -506,13 +505,12 @@ class TestWorkflowTagAutomation:
            load_name_to_atp_and_relationships_mock)
     def test_first_pass_curation_tbd_set_when_reference_classification_last(self, db, auth_headers, test_reference):  # noqa
         """Order-independent: if reference classification rolls up to complete LAST (entity
-        extraction + curation classification already complete), TBD is still seeded."""
+        extraction already complete), TBD is still seeded."""
         load_name_to_atp_and_relationships_mock()
         fb = _get_or_create_fb_mod(db)
         reference = db.query(ReferenceModel).filter(ReferenceModel.curie == test_reference.new_ref_curie).one()
-        # entity extraction + curation classification already complete
+        # entity extraction already complete
         db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000174'))
-        db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000312'))
         # reference classification still in progress
         db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000178'))
         subtask = WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000214')
@@ -535,46 +533,51 @@ class TestWorkflowTagAutomation:
 
     @patch("agr_literature_service.api.crud.ateam_db_helpers.load_name_to_atp_and_relationships",
            load_name_to_atp_and_relationships_mock)
-    def test_first_pass_curation_tbd_set_when_curation_classification_last(self, db, auth_headers, test_reference):  # noqa
-        """Order-independent: if curation classification rolls up to complete LAST (entity
-        extraction + reference classification already complete), TBD is still seeded."""
+    def test_first_pass_curation_tbd_needs_no_curation_classification(self, db, auth_headers, test_reference):  # noqa
+        """SCRUM-7125: FB papers no longer get a curation classification tag (its genetic data
+        sub-task moved under reference classification), so TBD is seeded from entity extraction
+        and reference classification alone, and a curation classification roll-up no longer
+        triggers the check."""
         load_name_to_atp_and_relationships_mock()
         fb = _get_or_create_fb_mod(db)
         reference = db.query(ReferenceModel).filter(ReferenceModel.curie == test_reference.new_ref_curie).one()
-        # entity extraction + reference classification already complete
+        # curation classification rolling up does not seed TBD, even with a stray 312 next to it
         db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000174'))
-        db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000169'))
-        # curation classification still in progress
         db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000314'))
         subtask = WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000214')
         db.add(subtask)
         db.commit()
-
         sub_task_complete(db, subtask, ['curation classification'])
         db.commit()
+        tbd = db.query(WorkflowTagModel).filter(
+            WorkflowTagModel.reference_id == reference.reference_id,
+            WorkflowTagModel.mod_id == fb.mod_id,
+            WorkflowTagModel.workflow_tag_id == 'ATP:0000371')
+        assert tbd.first() is None  # reference classification is not complete
 
-        assert db.query(WorkflowTagModel).filter(
+        # reference classification completing seeds it, with no curation classification
+        # complete tag required
+        db.query(WorkflowTagModel).filter(
             WorkflowTagModel.reference_id == reference.reference_id,
             WorkflowTagModel.mod_id == fb.mod_id,
-            WorkflowTagModel.workflow_tag_id == 'ATP:0000312'
-        ).first()  # curation classification rolled up to complete
-        assert db.query(WorkflowTagModel).filter(
-            WorkflowTagModel.reference_id == reference.reference_id,
-            WorkflowTagModel.mod_id == fb.mod_id,
-            WorkflowTagModel.workflow_tag_id == 'ATP:0000371'
-        ).count() == 1
+            WorkflowTagModel.workflow_tag_id == 'ATP:0000312').delete()
+        db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000178'))
+        db.commit()
+        sub_task_complete(db, subtask, ['reference classification'])
+        db.commit()
+        assert tbd.count() == 1
 
     @patch("agr_literature_service.api.crud.ateam_db_helpers.load_name_to_atp_and_relationships",
            load_name_to_atp_and_relationships_mock)
     def test_first_pass_curation_tbd_not_set_when_incomplete(self, db, auth_headers, test_reference):  # noqa
-        """TBD is NOT seeded when only two of the three prerequisites are complete, even
-        after entity extraction rolls up to complete."""
+        """TBD is NOT seeded when reference classification is not complete, even after
+        entity extraction rolls up to complete."""
         load_name_to_atp_and_relationships_mock()
         fb = _get_or_create_fb_mod(db)
         reference = db.query(ReferenceModel).filter(ReferenceModel.curie == test_reference.new_ref_curie).one()
-        # curation classification complete (ATP:0000312) is missing
+        # reference classification still in progress (ATP:0000178), not complete
         db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000190'))
-        db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000169'))
+        db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000178'))
         subtask = WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id='ATP:0000214')
         db.add(subtask)
         db.commit()
@@ -597,13 +600,12 @@ class TestWorkflowTagAutomation:
            load_name_to_atp_and_relationships_mock)
     def test_first_pass_curation_tbd_not_set_for_non_fb(self, db, auth_headers, test_mod, test_reference):  # noqa
         """First pass curation is FlyBase-only: a non-FB MOD never gets a TBD tag even when
-        all three prerequisites are complete and entity extraction rolls up to complete."""
+        both prerequisites are complete and entity extraction rolls up to complete."""
         load_name_to_atp_and_relationships_mock()
         mod = db.query(ModModel).filter(ModModel.abbreviation == test_mod.new_mod_abbreviation).one()
         reference = db.query(ReferenceModel).filter(ReferenceModel.curie == test_reference.new_ref_curie).one()
         db.add(WorkflowTagModel(reference=reference, mod=mod, workflow_tag_id='ATP:0000190'))
         db.add(WorkflowTagModel(reference=reference, mod=mod, workflow_tag_id='ATP:0000169'))
-        db.add(WorkflowTagModel(reference=reference, mod=mod, workflow_tag_id='ATP:0000312'))
         subtask = WorkflowTagModel(reference=reference, mod=mod, workflow_tag_id='ATP:0000214')
         db.add(subtask)
         db.commit()
@@ -630,13 +632,13 @@ class TestWorkflowTagAutomation:
         load_name_to_atp_and_relationships_mock()
         fb = _get_or_create_fb_mod(db)
         reference = db.query(ReferenceModel).filter(ReferenceModel.curie == test_reference.new_ref_curie).one()
-        for atp in ('ATP:0000174', 'ATP:0000169', 'ATP:0000312'):
+        for atp in ('ATP:0000174', 'ATP:0000169'):
             db.add(WorkflowTagModel(reference=reference, mod=fb, workflow_tag_id=atp))
         db.commit()
         trigger = db.query(WorkflowTagModel).filter(
             WorkflowTagModel.reference_id == reference.reference_id,
             WorkflowTagModel.mod_id == fb.mod_id,
-            WorkflowTagModel.workflow_tag_id == 'ATP:0000312'
+            WorkflowTagModel.workflow_tag_id == 'ATP:0000169'
         ).one()
 
         set_first_pass_curation_tbd(db, trigger, [])

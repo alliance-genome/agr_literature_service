@@ -7,9 +7,9 @@ recorded elsewhere, and is returned here so the diagram need not hard-code it:
 * handoffs -- a state of one workflow starts another. Most are
   ``proceed_on_value`` actions on a transition into that state, read from the
   MOD's workflow_transition rows (e.g. FB "file converted to text" starts
-  curation classification for research articles). FlyBase's first pass
-  curation is started in code once entity extraction, reference classification
-  and curation classification are all complete (``first_pass_curation``).
+  reference classification for research articles). FlyBase's first pass
+  curation is started in code once entity extraction and reference
+  classification are complete (``first_pass_curation``).
 * entry points -- an event outside every workflow starts one: a paper entering
   the MOD's corpus, a curator's choice on the sort page, the PubMed update. These
   live in code, so they are listed from the same constants that code uses.
@@ -102,10 +102,10 @@ def _proceed_on_value_handoffs(transitions) -> Dict[Tuple[str, str], List[Option
 
 def _first_pass_curation_handoffs() -> Dict[Tuple[str, str], List[Optional[str]]]:
     """FB: each prerequisite's "complete" state starts first pass curation once
-    all three are complete (``first_pass_curation.set_first_pass_curation_tbd``)."""
+    all of them are complete (``first_pass_curation.set_first_pass_curation_tbd``)."""
     tbd = get_atp_id_by_name(FIRST_PASS_CURATION_TBD_NAME, fallback=FIRST_PASS_CURATION_TBD_FALLBACK)
     return {
-        (get_atp_id_by_name(name, fallback=fallback), tbd): ["once all three prerequisites are complete"]
+        (get_atp_id_by_name(name, fallback=fallback), tbd): ["once all prerequisites are complete"]
         for name, fallback in REQUIRED_COMPLETE_NAME_TO_FALLBACK.items()
     }
 

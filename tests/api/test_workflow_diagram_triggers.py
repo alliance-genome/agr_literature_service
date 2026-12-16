@@ -86,11 +86,13 @@ def test_entry_points_per_mod():
 
 @patch("agr_literature_service.api.crud.ateam_db_helpers.load_name_to_atp_and_relationships",
        load_name_to_atp_and_relationships_mock)
-def test_first_pass_curation_starts_once_three_workflows_complete():
+def test_first_pass_curation_starts_once_both_workflows_complete():
+    """Entity extraction and reference classification; curation classification complete
+    (ATP:0000312) is no longer a prerequisite (SCRUM-7125)."""
     load_name_to_atp_and_relationships_mock()
     handoffs = triggers._first_pass_curation_handoffs()
-    assert set(handoffs) == {("ATP:0000174", "ATP:0000371"), ("ATP:0000169", "ATP:0000371"),
-                             ("ATP:0000312", "ATP:0000371")}
+    assert set(handoffs) == {("ATP:0000174", "ATP:0000371"), ("ATP:0000169", "ATP:0000371")}
+    assert set(map(tuple, handoffs.values())) == {("once all prerequisites are complete",)}
 
 
 class TestWorkflowDiagramTriggersApi:
