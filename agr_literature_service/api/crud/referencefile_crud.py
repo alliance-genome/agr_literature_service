@@ -1116,8 +1116,10 @@ def file_upload_single(db: Session, metadata: dict, file: UploadFile):  # pragma
                     metadata["file_publication_status"] == "temp" and referencefile_instance.file_publication_status == "final":
                 referencefile_instance.file_publication_status = "temp"  # type: ignore
             db.commit()
-        if all(referencefile_mod.mod.abbreviation != mod_abbreviation for referencefile_mod in
-               referencefile_instance.referencefile_mods if referencefile_mod.mod is not None):
+        # a link without a MOD means the file is shared by all MODs, which is what mod_abbreviation None asks for
+        linked_mods = {referencefile_mod.mod.abbreviation if referencefile_mod.mod is not None else None
+                       for referencefile_mod in referencefile_instance.referencefile_mods}
+        if mod_abbreviation not in linked_mods:
             create_mod_connection(db, ReferencefileModSchemaPost(referencefile_id=referencefile_instance.referencefile_id,
                                                                  mod_abbreviation=mod_abbreviation))
     else:
