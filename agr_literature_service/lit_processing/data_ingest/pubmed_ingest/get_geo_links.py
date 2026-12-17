@@ -8,16 +8,21 @@ import logging
 import os
 import sys
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import requests
 
+ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 ELINK_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/elink.fcgi"
 ESUMMARY_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
 
 # Conservative throttle: 3 req/s without an API key, 10 req/s with one.
 _THROTTLE_SECONDS_NO_KEY = 0.34
 _THROTTLE_SECONDS_WITH_KEY = 0.11
+
+# Every GEO Series that names at least one PubMed paper (~235,000 in 2026-12)
+_SERIES_WITH_PUBMED_QUERY = "gse[ETYP] AND gds_pubmed[FILT]"
+_SERIES_PAGE_SIZE = 500
 
 _MAX_RETRIES = 5
 _RETRY_BACKOFF_BASE = 2
@@ -154,6 +159,66 @@ def get_geo_accessions_for_pmids_with_split(pmids: List[str]) -> Dict[str, List[
         left = get_geo_accessions_for_pmids_with_split(pmids[:mid])
         right = get_geo_accessions_for_pmids_with_split(pmids[mid:])
         return {**left, **right}
+
+
+def _fetch_series_page(query_key: str, webenv: str, start: int, size: int) -> Dict[str, dict]:
+    """``size`` esummary records from ``start`` as {uid: record}; raises when NCBI keeps
+    answering without a result.
+
+    NCBI refuses to return more than 10 MB as JSON, which a page of series with many
+    samples can exceed (one did on 2026-12-17), so a refused page is read in halves.
+    """
+    params = {"db": "gds", "query_key": query_key, "WebEnv": webenv, "retstart": str(start),
+              "retmax": str(size), "retmode": "json"}
+    params.update(_base_params())
+    for _attempt in range(_MAX_RETRIES):
+        data = _get_with_retry(ESUMMARY_URL, params)
+        _throttle()
+        result = data.get("result")
+        if result and result.get("uids"):
+            return {uid: result.get(uid) or {} for uid in result["uids"]}
+        if size > 1 and "max size" in str(data):
+            half = size // 2
+            logger.info("NCBI page of %d series at %d is too big for JSON; reading it in halves", size, start)
+            return {**_fetch_series_page(query_key, webenv, start, half),
+                    **_fetch_series_page(query_key, webenv, start + half, size - half)}
+        logger.warning("NCBI esummary page at %d has no result: %s", start, str(data)[:300])
+        time.sleep(_RETRY_BACKOFF_BASE)
+    raise RuntimeError(f"NCBI esummary page at {start} has no result")
+
+
+def fetch_all_geo_series_pmids() -> Tuple[List[Tuple[str, str]], int, int]:
+    """Every (GSE accession, pmid) pair in GEO, read from GEO's side (SCRUM-6848).
+
+    About 470 requests and half an hour, against two requests per 200 papers for the
+    per-PMID lookup above, and it shows what GEO no longer links.
+
+    Returns (pairs, series expected, series read). A page that fails after its retries is
+    logged and left out, so the list is complete only when the two numbers are equal.
+    """
+    params = {"db": "gds", "term": _SERIES_WITH_PUBMED_QUERY, "usehistory": "y", "retmax": "0", "retmode": "json"}
+    params.update(_base_params())
+    search = _get_with_retry(ESEARCH_URL, params)["esearchresult"]
+    _throttle()
+    expected = int(search["count"])
+    logger.info("GEO has %d series with a PubMed paper", expected)
+    pairs: List[Tuple[str, str]] = []
+    read = 0
+    for start in range(0, expected, _SERIES_PAGE_SIZE):
+        try:
+            page = _fetch_series_page(search["querykey"], search["webenv"], start,
+                                      min(_SERIES_PAGE_SIZE, expected - start))
+        except Exception as exc:
+            logger.warning("Leaving out the page of GEO series at %d: %s", start, exc)
+            continue
+        for record in page.values():
+            accession = record.get("accession")
+            if not (isinstance(accession, str) and accession.startswith("GSE")):
+                continue
+            read += 1
+            pairs.extend((accession, str(pmid)) for pmid in record.get("pubmedids") or [])
+    logger.info("Read %d of %d GEO series, %d links to papers", read, expected, len(pairs))
+    return pairs, expected, read
 
 
 def _cli() -> None:  # pragma: no cover
