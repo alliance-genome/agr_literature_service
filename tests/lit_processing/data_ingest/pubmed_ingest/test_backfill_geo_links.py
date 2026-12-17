@@ -7,7 +7,10 @@ behaviour of the helpers that don't touch the DB.
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest import backfill_geo_links
+from agr_literature_service.lit_processing.data_ingest.utils.dataset_xref_sync import SyncResult
 
 
 class TestInsertGeoXrefs:
@@ -84,3 +87,22 @@ class TestSinceDaysThreshold:
         after = datetime.utcnow()
         assert threshold is not None
         assert before - timedelta(days=7) <= threshold <= after - timedelta(days=7)
+
+
+class TestSync:
+
+    @pytest.mark.parametrize("expected,read,complete,ok", [
+        (200000, 200000, True, True),
+        (200000, 199000, False, True),    # a page missing: add only, not a failure
+        (200000, 150000, False, False),   # too much missing
+        (50, 50, False, False),           # implausibly short list
+    ])
+    def test_removes_only_with_the_complete_list(self, expected, read, complete, ok):
+        with patch.object(backfill_geo_links, "fetch_all_geo_series_pmids", return_value=([], expected, read)), \
+                patch.object(backfill_geo_links, "create_postgres_session"), \
+                patch.object(backfill_geo_links, "set_global_user_id") as set_user, \
+                patch.object(backfill_geo_links, "sync_dataset_xrefs", return_value=SyncResult()) as sync:
+            assert backfill_geo_links.sync(dry_run=True) is ok
+        assert sync.call_args.kwargs["complete"] is complete
+        assert sync.call_args.kwargs["max_per_reference"] == 500
+        set_user.assert_not_called()

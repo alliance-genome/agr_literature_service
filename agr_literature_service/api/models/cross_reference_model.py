@@ -110,7 +110,10 @@ class CrossReferenceModel(Base, AuditedModel):
         Index('idx_curie',
               'curie',
               unique=True,
-              postgresql_where=(is_obsolete.is_(False)))
+              # one PDB entry or GEO series can belong to several papers (alembic c8e5f9a2d3b1)
+              postgresql_where=(and_(is_obsolete.is_(False),
+                                     curie_prefix != 'PDB',
+                                     curie_prefix != 'GEO')))
     )
 
     @validates('is_obsolete')
