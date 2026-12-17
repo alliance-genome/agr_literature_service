@@ -8,7 +8,7 @@ MARC_LANGUAGE_NAMES was generated from https://www.loc.gov/standards/codelists/l
 (downloaded 2026-12-11): every code with its authorized name, including discontinued codes,
 which older records may still carry.
 """
-from typing import Dict, Optional
+from typing import Dict, Iterable, List, Optional
 
 MARC_LANGUAGE_NAMES: Dict[str, str] = {
     'aar': 'Afar',
@@ -550,3 +550,10 @@ def language_name(value: Optional[str]) -> Optional[str]:
         return None
     key = value.strip().lower()
     return MARC_LANGUAGE_NAMES.get(key) or LEGACY_LANGUAGE_NAMES.get(key, value)
+
+
+def language_names(values: Optional[Iterable[Optional[str]]]) -> List[str]:
+    """language_name for each value of a list, such as PubMed's abstract languages
+    (["chi", "eng"] -> ["Chinese", "English"]), in order, without blank values."""
+    names = (language_name(value) for value in values or [])
+    return [name for name in names if name is not None]
