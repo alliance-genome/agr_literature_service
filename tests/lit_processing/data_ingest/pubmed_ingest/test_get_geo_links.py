@@ -5,6 +5,7 @@ import pytest
 import requests
 
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.get_geo_links import (
+    fetch_all_geo_series_pmids,
     get_geo_accessions_for_pmid,
     get_geo_accessions_for_pmids,
     get_geo_accessions_for_pmids_with_split,
@@ -305,3 +306,45 @@ class TestGetGeoLinksIntegration:
         result = get_geo_accessions_for_pmid("32606685")
         assert isinstance(result, list)
         assert all(a.startswith("GSE") for a in result)
+
+
+class TestFetchAllGeoSeriesPmids:
+
+    MODULE = "agr_literature_service.lit_processing.data_ingest.pubmed_ingest.get_geo_links"
+    SEARCH = {"esearchresult": {"count": "700", "querykey": "1", "webenv": "W"}}
+
+    @staticmethod
+    def _page(start, n):
+        uids = [str(200000000 + start + i) for i in range(n)]
+        records = {uid: {"accession": f"GSE{int(uid) - 200000000}", "pubmedids": ["11", 12]} for uid in uids}
+        return {"result": {"uids": uids, **records}}
+
+    def _fetch(self, responses):
+        with patch(f"{self.MODULE}._get_with_retry", side_effect=responses) as get, \
+                patch(f"{self.MODULE}.time.sleep"):
+            return fetch_all_geo_series_pmids(), get
+
+    def test_reads_every_page(self):
+        (pairs, expected, read), get = self._fetch([self.SEARCH, self._page(0, 500), self._page(500, 200)])
+        assert (expected, read, len(pairs)) == (700, 700, 1400)
+        assert ("GSE699", "12") in pairs
+        assert [call.args[1]["retstart"] for call in get.call_args_list[1:]] == ["0", "500"]
+
+    def test_failed_page_is_left_out_and_counted(self):
+        (pairs, expected, read), _ = self._fetch(
+            [self.SEARCH, requests.exceptions.ConnectionError("down"), self._page(500, 200)])
+        assert (expected, read, len(pairs)) == (700, 200, 400)
+
+    def test_answer_without_a_result_is_asked_for_again(self):
+        (_, expected, read), _ = self._fetch(
+            [self.SEARCH, {"error": "try later"}, self._page(0, 500), self._page(500, 200)])
+        assert read == expected
+
+    def test_page_too_big_for_json_is_read_in_halves(self):
+        too_big = {"eutilsresult": {"ERROR": "Input XML size is 10727046 bytes, and cannot be transformed "
+                                             "to JSON. the max size is 10MB"}}
+        (pairs, expected, read), get = self._fetch(
+            [self.SEARCH, too_big, self._page(0, 250), self._page(250, 250), self._page(500, 200)])
+        assert (expected, read, len(set(pairs))) == (700, 700, 1400)
+        assert [(call.args[1]["retstart"], call.args[1]["retmax"]) for call in get.call_args_list[1:]] == [
+            ("0", "500"), ("0", "250"), ("250", "250"), ("500", "200")]

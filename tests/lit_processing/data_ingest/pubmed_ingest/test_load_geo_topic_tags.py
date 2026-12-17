@@ -7,6 +7,7 @@ takes its references as an argument so it can run without a session.
 """
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi import HTTPException
 
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest import (
@@ -16,8 +17,16 @@ from agr_literature_service.lit_processing.data_ingest.pubmed_ingest import (
 
 EMPTY_COUNTS = {
     "refs_scanned": 0, "tet_created": 0, "tet_skipped_duplicate": 0, "errors": 0,
-    "aborted": 0,
+    "aborted": 0, "tet_removed": 0, "removal_blocked": 0,
 }
+
+
+@pytest.fixture(autouse=True)
+def no_stale_tags():
+    """The removal needs a database: see test_dataset_xref_sync.py."""
+    with patch.object(mod, "remove_topic_tags_without_links", return_value=(0, True)):
+        yield
+
 
 REFERENCES = [(1, "AGRKB:101000000000001"), (2, "AGRKB:101000000000002")]
 
