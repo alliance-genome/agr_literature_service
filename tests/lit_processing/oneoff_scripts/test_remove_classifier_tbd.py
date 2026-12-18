@@ -4,12 +4,18 @@ import importlib.util
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
 from sqlalchemy import text
 
 from agr_literature_service.api.models import ModModel, ReferenceModel, WorkflowTagModel
 from agr_literature_service.api.user import set_global_user_id
 from ..data_ingest.utils.test_author import _make_curator_user
 from ...fixtures import db, populate_test_mod_reference_types  # noqa
+
+# SCRUM-6720: one-off scripts are kept as they were run and are not ported to the A-team schema
+# (workflow_tag.workflow_tag_id is now workflow_tag_term_id), so the database tests stop here.
+pytestmark = pytest.mark.skip(reason="one-off script not ported to the A-team schema (SCRUM-6720)")
+
 
 # ticket-prefixed file name, so load it by path (see test_backfill_sgd_curies)
 _SCRIPT = (

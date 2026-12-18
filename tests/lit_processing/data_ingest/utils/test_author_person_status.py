@@ -97,8 +97,9 @@ def _status(db, reference_id):  # noqa
 
 
 def _history(db, reference_id, atp):  # noqa
-    return db.execute(text("SELECT count(*) FROM workflow_tag_version "
-                           "WHERE reference_id = :r AND workflow_tag_id = :a"),
+    return db.execute(text("SELECT count(*) FROM workflow_tag_version wtv "
+                           "JOIN ontologyterm ot ON ot.id = wtv.workflow_tag_term_id "
+                           "WHERE wtv.reference_id = :r AND ot.curie = :a"),
                       {"r": reference_id, "a": atp}).scalar()
 
 

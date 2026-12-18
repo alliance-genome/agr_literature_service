@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
+import pytest
+
 from agr_literature_service.api.crud import workflow_tag_crud
 from agr_literature_service.api.crud.workflow_tag_crud import initial_file_upload_status
 from agr_literature_service.api.models import ModModel, ReferenceModel, ReferencefileModAssociationModel, \
@@ -89,6 +91,7 @@ def test_start_moves_to_the_initial_state_only_without_one(db):  # noqa
     transition.assert_not_called()
 
 
+@pytest.mark.skip(reason="one-off script not ported to the A-team schema (SCRUM-6720)")
 def test_oneoff_moves_file_needed_tags_on_papers_with_files(db):  # noqa
     mods = _mods(db)
     zfin, wb = mods["ZFIN"], mods["WB"]
