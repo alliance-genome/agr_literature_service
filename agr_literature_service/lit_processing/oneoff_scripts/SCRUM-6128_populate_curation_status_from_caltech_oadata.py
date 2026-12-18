@@ -15,26 +15,26 @@ SCRUM-6130_populate_curation_status_from_caltech_positive.py:
                     can be loaded clean. Dry-run unless --commit is given; does
                     not read the TSV. See run_purge for which rows qualify.
 
-The source TSV is entry-level (one row per curated entity), so many rows share the
-same (topic, reference); the script collapses them to one curation_status row per
-(topic, reference):
+The source TSV is the exporter's per-paper file, curation_status.<date>.tsv (one
+row per (topic, reference)), read by column name. The exporter decides every value:
+it prefers 'curated' (ATP:0000239) over 'curation in progress' (ATP:0000237), takes
+the curator and date of the most recent entry, and sets the curation tag by
+WormBase's rules (Kimberly, 2026-12-18), so the script copies each row as is and
+does no grouping of its own. A row with a blank or malformed tag, an unexpected
+status, a blank curator_timestamp, or a (topic, reference) seen twice stops the
+run before anything is written.
 
-  * status tie-break: prefer 'curated' (ATP:0000239) over 'curation in progress'
-    (ATP:0000237) when a pair has both;
-  * among the entries with the winning status, the earliest curator_timestamp
-    (the original curation event) supplies the curator and date.
+Row mapping (per TSV row):
 
-Row mapping (per winning entry):
-
-  topic            <- topic_atp                    (TSV column 5)
-  reference_id     <- reference for the WB curie    (TSV column 4, e.g. WB:WBPaper..)
+  topic            <- topic_atp
+  reference_id     <- reference for the WB curie    (reference, e.g. WB:WBPaper..)
   mod_id           <- WB
-  curation_status  <- curation_status_atp           (TSV column 6, per-row)
-  curation_tag     =  ATP:0000227   ('curatable')   (constant)
+  curation_status  <- curation_status_atp
+  curation_tag     <- curation_tag_atp              (e.g. ATP:0000227 'curatable')
   note             =  NULL
-  created_by       <- curator                        (TSV column 9, already WBPerson<n>)
+  created_by       <- curator                        (already WBPerson<n>)
   updated_by       <- curator
-  date_created     <- curator_timestamp              (TSV column 10, parsed to UTC)
+  date_created     <- curator_timestamp              (parsed to UTC)
   date_updated     <- curator_timestamp
 
 SCRUM-6518: each inserted base row also gets one curation_status_source_association
@@ -55,8 +55,8 @@ validated-negative backfill row, ATP:0000299) as a conflict.
 By default every ATP topic in the file is processed; restrict with --topics
 (comma-separated) or --topics all.
 
-TSV url defaults to the 20260827 oa_data snapshot; override with env
-WB_OADATA_TSV_URL (the /files/pub/ path is public, no credentials).
+TSV url defaults to the latest per-paper file of the 20260827 oa_data set; override
+with env WB_OADATA_TSV_URL (the /files/pub/ path is public, no credentials).
 
 Run against literature-4005 by loading its env file first, from the repository
 root (the directory that contains the agr_literature_service package), e.g.:
@@ -83,6 +83,8 @@ file path directly.)
 """
 
 import argparse
+import csv
+import io
 import logging
 import os
 import re
@@ -111,9 +113,9 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 
-CURATED = "ATP:0000239"           # 'curated' (preferred in tie-break)
+CURATED = "ATP:0000239"           # 'curated'
 IN_PROGRESS = "ATP:0000237"       # 'curation in progress'
-CURATION_TAG = "ATP:0000227"      # 'curatable'
+ATP_CURIE = re.compile(r"ATP:\d{7}")
 MOD_ABBREVIATION = "WB"
 WB_CURIE_PREFIX = "WB"
 
@@ -128,36 +130,36 @@ STATUS_LABEL = {CURATED: "curated", IN_PROGRESS: "curation-in-progress"}
 
 DEFAULT_TSV_URL = (
     "https://caltech-curation.textpressolab.com/files/pub/kimberly/"
-    "20260827_oa_data/curation_status.20260916_142702.entries.tsv"
+    "20260827_oa_data/curation_status.latest.tsv"
 )
 TSV_URL = os.environ.get("WB_OADATA_TSV_URL", DEFAULT_TSV_URL)
+
+# TSV column -> record key; the file is read by these names, not by position
+TSV_COLUMNS = {
+    "reference": "reference",
+    "topic_atp": "topic",
+    "curation_status_atp": "status",
+    "curator": "curator",
+    "curator_timestamp": "timestamp",
+    "curation_tag_atp": "tag",
+    "curation_tag_label": "tag_label",
+}
 
 DEFAULT_REPORT_FILE = "curation_status_oadata.txt"
 BATCH_COMMIT_SIZE = 500
 
 
 def fetch_tsv_rows():
-    """Fetch the TSV live and yield dicts of the columns we need."""
+    """Fetch the per-paper TSV live and return dicts keyed by TSV_COLUMNS values."""
     logger.info(f"fetching {TSV_URL}")
     with urllib.request.urlopen(TSV_URL, timeout=180) as response:
         text = response.read().decode("utf-8")
-    lines = text.splitlines()
-    rows = []
-    for line in lines[1:]:            # skip header
-        if not line.strip():
-            continue
-        f = line.split("\t")
-        if len(f) < 11:
-            logger.warning(f"skipping malformed row (<11 cols): {line!r}")
-            continue
-        rows.append({
-            "datatype": f[1].strip(),
-            "reference": f[3].strip(),
-            "topic": f[4].strip(),                 # topic_atp
-            "status": f[5].strip(),                # curation_status_atp
-            "curator": f[8].strip(),               # curator (col 9)
-            "timestamp": f[9].strip(),             # curator_timestamp (col 10)
-        })
+    reader = csv.DictReader(io.StringIO(text), delimiter="\t")
+    missing = [c for c in TSV_COLUMNS if c not in (reader.fieldnames or [])]
+    if missing:
+        raise RuntimeError(f"TSV is missing columns {missing}; header: {reader.fieldnames}")
+    rows = [{key: (row[column] or "").strip() for column, key in TSV_COLUMNS.items()}
+            for row in reader]
     logger.info(f"TSV data rows: {len(rows)}")
     return rows
 
@@ -178,41 +180,43 @@ def parse_timestamp(value):
     return dt.astimezone(pytz.UTC)
 
 
-def collapse_entries(rows, topics):
-    """Collapse entry-level rows to one winning entry per (topic, reference).
+def select_rows(rows, topics):
+    """Validate the per-paper rows and key them by (topic, reference).
 
-    Winner: prefer CURATED over IN_PROGRESS; tie-break on earliest timestamp.
     Only rows whose topic is in ``topics`` (a set, or None for all) are kept.
-    Returns (best-dict keyed by (topic, reference), filtered_out count).
+    The exporter has already chosen one status, tag, curator and date per
+    (topic, reference), so nothing is merged here: a duplicate pair, a status
+    other than curated / in progress, a blank or malformed tag, or a blank
+    timestamp is an export problem, and all of them are reported together
+    before raising, so nothing is loaded from a file that breaks the contract.
+    Returns (dict keyed by (topic, reference), filtered_out count).
     """
-    best = {}
+    selected = {}
     filtered_out = 0
-    for row in rows:
-        topic = row["topic"]
-        if topics is not None and topic not in topics:
+    problems = []
+    for line_number, row in enumerate(rows, start=2):   # line 1 is the header
+        if topics is not None and row["topic"] not in topics:
             filtered_out += 1
             continue
+        where = f"line {line_number} {row['reference']} {row['topic']}"
+        key = (row["topic"], row["reference"])
+        if key in selected:
+            problems.append(f"{where}: (topic, reference) appears more than once")
+            continue
+        if row["status"] not in (CURATED, IN_PROGRESS):
+            problems.append(f"{where}: unexpected curation_status_atp {row['status']!r}")
+        if not ATP_CURIE.fullmatch(row["tag"]):
+            problems.append(f"{where}: curation_tag_atp {row['tag']!r} is not an ATP curie")
         ts = parse_timestamp(row["timestamp"])
         if ts is None:
-            # Blank curator_timestamp (a handful of entries); every (topic,
-            # reference) pair has at least one dated entry, so skip these.
-            continue
-        key = (topic, row["reference"])
-        rank = 1 if row["status"] == CURATED else 0
-        current = best.get(key)
-        if (current is None
-                or rank > current["rank"]
-                or (rank == current["rank"] and ts < current["ts"])):
-            best[key] = {
-                "topic": topic,
-                "reference": row["reference"],
-                "datatype": row["datatype"],
-                "status": row["status"],
-                "curator": row["curator"],
-                "ts": ts,
-                "rank": rank,
-            }
-    return best, filtered_out
+            problems.append(f"{where}: blank curator_timestamp")
+        selected[key] = {**row, "ts": ts}
+    if problems:
+        for problem in problems[:50]:
+            logger.error(f"  {problem}")
+        raise RuntimeError(f"{len(problems)} problem rows in {TSV_URL} (first 50 above); "
+                           "nothing was written")
+    return selected, filtered_out
 
 
 def resolve_references(db, curies):
@@ -276,12 +280,12 @@ def resolve_tag_source_id(db, wb_mod_id):
 
 
 def classify(db, rows, topics):
-    """Collapse + resolve + classify. Returns
+    """Validate + resolve + classify. Returns
     (wb_mod_id, records, not_found_rows, filtered_out).
 
     records: one dict per resolvable (topic, reference) with reference_id / agrkb /
-    status / curator / ts / datatype / classification ('new'|'already-present'|
-    'conflict') and existing value.
+    status / tag / tag_label / curator / ts / classification ('new'|
+    'already-present'|'conflict') and existing value.
     """
     wb_mod_id = (
         db.query(ModModel.mod_id)
@@ -290,8 +294,14 @@ def classify(db, rows, topics):
     )
     logger.info(f"WB mod_id: {wb_mod_id}")
 
-    best, filtered_out = collapse_entries(rows, topics)
+    best, filtered_out = select_rows(rows, topics)
     logger.info(f"distinct (topic, reference) pairs: {len(best)}")
+    tag_counts = defaultdict(int)
+    for entry in best.values():
+        tag_counts[(STATUS_LABEL.get(entry["status"], entry["status"]),
+                    entry["tag"], entry["tag_label"])] += 1
+    for (status, tag, label), count in sorted(tag_counts.items()):
+        logger.info(f"  {status:22} {tag} {label}: {count}")
 
     ref_map = resolve_references(db, {b["reference"] for b in best.values()})
     logger.info(f"references resolved: {len(ref_map)}")
@@ -316,7 +326,7 @@ def classify(db, rows, topics):
         prior = existing.get((entry["topic"], reference_id))
         if prior is None:
             classification = "new"
-        elif prior == (entry["status"], CURATION_TAG):
+        elif prior == (entry["status"], entry["tag"]):
             classification = "already-present"
         else:
             classification = "conflict"
@@ -348,7 +358,7 @@ def run_populate(db, wb_mod_id, tag_source_id, records, not_found_rows,
                 reference_id=record["reference_id"],
                 mod_id=wb_mod_id,
                 curation_status=record["status"],
-                curation_tag=CURATION_TAG,
+                curation_tag=record["tag"],
                 note=None,
                 created_by=curator,
                 updated_by=curator,
@@ -357,7 +367,7 @@ def run_populate(db, wb_mod_id, tag_source_id, records, not_found_rows,
                 source_associations=[CurationStatusSourceAssociationModel(
                     tag_source_id=tag_source_id,
                     curation_status=record["status"],
-                    curation_tag=CURATION_TAG,
+                    curation_tag=record["tag"],
                     note=None,
                     created_by=curator,
                     updated_by=curator,
@@ -404,9 +414,10 @@ def purge_skip_reason(row, tag_source_id):
     for obj in (row, association):
         if obj.date_updated != obj.date_created or obj.updated_by != obj.created_by:
             return "edited since load"
-        if obj.note is not None or obj.curation_tag != CURATION_TAG:
+        if obj.note is not None:
             return "edited since load"
-    if association.curation_status != row.curation_status:
+    if (association.curation_status != row.curation_status
+            or association.curation_tag != row.curation_tag):
         return "edited since load"
     return None
 
@@ -482,14 +493,14 @@ def run_report(total_rows, records, not_found_rows, filtered_out, topics_display
     with open(output_file, "w") as out:
         out.write("Caltech oa_data curation_status  vs  literature curation_status (WB)\n")
         out.write(f"source TSV : {TSV_URL}\n")
-        out.write("tag        : curation_tag=ATP:0000227 (curatable); status from the file\n")
-        out.write("tie-break  : prefer curated (ATP:0000239); earliest timestamp of winner\n")
+        out.write("values     : status, curation tag, curator and date from each TSV row "
+                  "(the exporter picks them)\n")
         out.write(f"tag_source : {tag_source_id} (source_method={SOURCE_METHOD}, "
                   f"validation_type={SOURCE_VALIDATION_TYPE}); attached to each new row\n")
         out.write("mode       : report (read-only; no database writes)\n")
         out.write(f"topics     : {topics_display}\n\n")
         out.write("=== SUMMARY ===\n")
-        out.write(f"  TSV data rows (entries)            : {total_rows}\n")
+        out.write(f"  TSV data rows (topic, reference)   : {total_rows}\n")
         out.write(f"  skipped (topic not selected)       : {filtered_out}\n")
         out.write(f"  distinct (topic,reference) pairs   : {len(records) + len(not_found_rows)}\n")
         out.write(f"  reference not found in DB          : {len(not_found_rows)}\n")
@@ -507,15 +518,16 @@ def run_report(total_rows, records, not_found_rows, filtered_out, topics_display
                 else:
                     label = r["classification"]
                 out.write(f"  reference_id={r['reference_id']}  {r['agrkb']}  "
-                          f"{r['reference']}  {r['datatype']}  "
+                          f"{r['reference']}  "
                           f"{STATUS_LABEL.get(r['status'], r['status'])}  "
+                          f"{r['tag_label'] or r['tag']}  "
                           f"{r['curator']}  [{label}]\n")
             out.write("\n")
 
         if not_found_rows:
             out.write(f"=== REFERENCES NOT FOUND IN DB ({len(not_found_rows)}) ===\n")
             for r in not_found_rows:
-                out.write(f"  {r['reference']}  {r['datatype']}  topic={r['topic']}\n")
+                out.write(f"  {r['reference']}  topic={r['topic']}\n")
 
     logger.info(f"new={n_new} already-present={n_already} conflict={n_conflict} "
                 f"not_found={len(not_found_rows)}")
