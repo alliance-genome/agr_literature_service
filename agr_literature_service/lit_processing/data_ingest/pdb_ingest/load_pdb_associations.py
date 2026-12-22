@@ -1,32 +1,40 @@
+"""Load PDB entry links (cross_reference) and the protein-structure topic tag from RCSB.
+
+Every run fetches RCSB's complete list of entries with a PubMed ID and writes only the
+differences (SCRUM-6848): links come from dataset_xref_sync, and a paper is tagged when it
+gets its first PDB link, not on every run. A tag removed since (by a curator, or by the
+retracted-papers job) therefore stays removed, and a change of the default data_context
+does not add a second tag to every paper.
+"""
+import argparse
 import logging
 import os
+import sys
 import time
 from os import path
 from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 import requests
 from fastapi import HTTPException
-from sqlalchemy import delete
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from agr_literature_service.api.crud import cross_reference_crud
 from agr_literature_service.api.crud.topic_entity_tag_crud import create_tag
 from agr_literature_service.api.models import (
     CrossReferenceModel,
     ModModel,
     ReferenceModel,
-    TopicEntityTagModel,
     TagSourceModel,
-)
-from agr_literature_service.api.schemas.cross_reference_schemas import (
-    CrossReferenceSchemaPost,
+    TopicEntityTagModel,
 )
 from agr_literature_service.api.schemas.topic_entity_tag_schemas import (
     TopicEntityTagSchemaPost,
 )
 from agr_literature_service.api.user import set_global_user_id
-from agr_literature_service.lit_processing.utils.db_read_utils import (
-    get_reference_id_by_pmid,
+from agr_literature_service.lit_processing.data_ingest.utils.dataset_xref_sync import (
+    MAX_CONSECUTIVE_ERRORS,
+    remove_topic_tags_without_links,
+    sync_dataset_xrefs,
 )
 from agr_literature_service.lit_processing.utils.sqlalchemy_utils import (
     create_postgres_session,
@@ -61,11 +69,12 @@ HTTP_MAX_ATTEMPTS = 4
 HTTP_BACKOFF_BASE_SECONDS = 5
 HTTP_TIMEOUT_SECONDS = 60
 
-# Cleanup of stale PDB cross_references and topic-only TETs (PDB references no
-# longer represented in RCSB) is gated behind a sanity threshold: if RCSB
-# returns fewer than this many pairs we treat the fetch as suspect and skip
-# the cleanup so a bad run can't wipe out the table.
+# If RCSB returns fewer pairs than this the fetch is suspect: links are added but none
+# removed, so a bad run can't wipe out the table. (RCSB has ~215,000.)
 PDB_CLEANUP_MIN_PAIRS = int(os.environ.get("PDB_XREF_CLEANUP_MIN_PAIRS", "1000"))
+# Entries the search lists with a PubMed ID but the data API returns without one; more
+# than this share means the list is incomplete.
+MAX_UNRESOLVED_PERCENT = 1
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -121,11 +130,12 @@ def _fetch_all_pdb_ids_with_pubmed() -> Iterator[str]:
         }
         payload = _post_with_retry(RCSB_SEARCH_URL, body)
         results = payload.get("result_set", [])
-        if not results:
-            return
         for entry in results:
             yield entry["identifier"]
         if len(results) < SEARCH_PAGE_SIZE:
+            total = payload.get("total_count")
+            if total is not None and start + len(results) < total:
+                raise RuntimeError(f"RCSB search stopped at {start + len(results)} of {total} entries")
             return
         start += SEARCH_PAGE_SIZE
         time.sleep(PAGE_PAUSE_SECONDS)
@@ -165,20 +175,26 @@ def _chunks(seq: List[str], size: int) -> Iterator[List[str]]:
         yield seq[i:i + size]
 
 
-def fetch_pdb_pubmed_pairs() -> Iterable[Tuple[str, str]]:
-    """Yield (pdb_id, pmid) for every RCSB entry with a PubMed ID."""
+def fetch_pdb_pubmed_pairs() -> Tuple[List[Tuple[str, str]], bool]:
+    """Return every RCSB (pdb_id, pmid) pair and whether the list is complete."""
     pdb_ids = list(_fetch_all_pdb_ids_with_pubmed())
     logger.info("RCSB returned %d PDB entries with PubMed IDs", len(pdb_ids))
+    pairs: List[Tuple[str, str]] = []
     for batch in _chunks(pdb_ids, GRAPHQL_BATCH_SIZE):
-        pdb_to_pmid = _fetch_pubmed_ids_graphql(batch)
-        for pdb_id, pmid in pdb_to_pmid.items():
-            if pmid:
-                yield (pdb_id, pmid)
+        pairs.extend(_fetch_pubmed_ids_graphql(batch).items())  # type: ignore[arg-type]
         time.sleep(PAGE_PAUSE_SECONDS)
+    unresolved = len(pdb_ids) - len(pairs)
+    complete = unresolved <= len(pdb_ids) * MAX_UNRESOLVED_PERCENT / 100
+    if unresolved:
+        logger.warning("RCSB returned no PubMed ID for %d of its %d entries", unresolved, len(pdb_ids))
+    return pairs, complete
 
 
-def get_or_create_source(db: Session) -> int:
-    """Return the tag_source.id for the PDB pipeline, creating it if absent."""
+def get_or_create_source(db: Session, create: bool = True) -> Optional[int]:
+    """Return the tag_source.id for the PDB pipeline, creating it if absent.
+
+    ``create=False`` (a dry run) returns None instead of creating it.
+    """
     mod = db.query(ModModel).filter_by(abbreviation=SECONDARY_DATA_PROVIDER_ABBR).one()
     existing = db.query(TagSourceModel).filter_by(
         source_evidence_assertion=ECO_AUTOMATIC_ASSERTION,
@@ -188,6 +204,8 @@ def get_or_create_source(db: Session) -> int:
     ).one_or_none()
     if existing:
         return existing.tag_source_id
+    if not create:
+        return None
     source = TagSourceModel(
         source_evidence_assertion=ECO_AUTOMATIC_ASSERTION,
         source_method=SOURCE_METHOD,
@@ -203,65 +221,30 @@ def get_or_create_source(db: Session) -> int:
     return source.tag_source_id
 
 
-def _delete_stale_xrefs(db: Session, current_curies: Set[str]) -> int:
-    """Delete non-obsolete PDB cross_references whose curie is no longer present
-    in the current RCSB view. Returns the deletion count."""
-    existing = db.query(
-        CrossReferenceModel.cross_reference_id,
-        CrossReferenceModel.curie,
-    ).filter(
-        CrossReferenceModel.curie_prefix == CURIE_PREFIX,
-        CrossReferenceModel.is_obsolete.is_(False),
-    ).all()
-    stale_ids = [
-        row.cross_reference_id
-        for row in existing
-        if row.curie not in current_curies
-    ]
-    if not stale_ids:
-        return 0
-    delete_stmt = delete(CrossReferenceModel).where(
-        CrossReferenceModel.cross_reference_id.in_(stale_ids)
-    )
-    result = db.execute(delete_stmt)
-    db.commit()
-    return result.rowcount or 0  # type: ignore[attr-defined]
+def _references_to_tag(db: Session, source_id: Optional[int],
+                       first_link_reference_ids: Set[int]) -> List[Tuple[int, str]]:
+    """Papers with a PDB link and no tag from this source that should get one: those that
+    never had one, and those that got their first PDB link in this run.
 
-
-def _delete_stale_topic_tets(
-    db: Session,
-    source_id: int,
-    current_reference_ids: Set[int],
-) -> int:
-    """Delete topic-only TETs from this source whose reference_id is no longer
-    in the current RCSB view. Returns the deletion count."""
-    existing = db.query(
-        TopicEntityTagModel.topic_entity_tag_id,
-        TopicEntityTagModel.reference_id,
-    ).filter(
-        TopicEntityTagModel.tag_source_id == source_id,
-    ).all()
-    stale_ids = [
-        row.topic_entity_tag_id
-        for row in existing
-        if row.reference_id not in current_reference_ids
-    ]
-    if not stale_ids:
-        return 0
-    delete_stmt = delete(TopicEntityTagModel).where(
-        TopicEntityTagModel.topic_entity_tag_id.in_(stale_ids)
-    )
-    result = db.execute(delete_stmt)
-    db.commit()
-    return result.rowcount or 0  # type: ignore[attr-defined]
-
-
-def _build_xref_payload(reference_curie: str, pdb_id: str) -> CrossReferenceSchemaPost:
-    return CrossReferenceSchemaPost(
-        curie=f"{CURIE_PREFIX}:{pdb_id.upper()}",
-        reference_curie=reference_curie,
-        pages=[PAGE_REFERENCE],
-    )
+    "Never had one" is read from the history, so a tag deleted since is not created again
+    and a tag that failed to be created last time is.
+    """
+    has_link = (db.query(CrossReferenceModel.cross_reference_id)
+                .filter(CrossReferenceModel.reference_id == ReferenceModel.reference_id,
+                        CrossReferenceModel.curie_prefix == CURIE_PREFIX,
+                        CrossReferenceModel.is_obsolete.is_(False)))
+    tagged_now = {reference_id for (reference_id,) in
+                  db.query(TopicEntityTagModel.reference_id)
+                  .filter(TopicEntityTagModel.tag_source_id == source_id)}
+    ever_tagged = {reference_id for (reference_id,) in db.execute(
+        text("SELECT DISTINCT reference_id FROM topic_entity_tag_version WHERE tag_source_id = :source_id"),
+        {"source_id": source_id})}
+    skip = tagged_now | (ever_tagged - first_link_reference_ids)
+    # first_link_reference_ids is named as well because a dry run has not stored the links
+    candidates = (db.query(ReferenceModel.reference_id, ReferenceModel.curie)
+                  .filter(has_link.exists() | ReferenceModel.reference_id.in_(first_link_reference_ids))
+                  .order_by(ReferenceModel.reference_id))
+    return [(reference_id, curie) for reference_id, curie in candidates if reference_id not in skip]
 
 
 def _build_topic_tet_payload(reference_curie: str, source_id: int) -> TopicEntityTagSchemaPost:
@@ -274,142 +257,92 @@ def _build_topic_tet_payload(reference_curie: str, source_id: int) -> TopicEntit
     )
 
 
-def _sync_topic_tets(
-    db: Session,
-    source_id: int,
-    reference_curies: Dict[int, str],
-    counts: Dict[str, int],
-) -> None:
-    """For each reference that has any PDB cross_reference this run, ensure a
-    topic-only protein-structure TET exists. ``create_tag`` is idempotent:
-    it raises HTTPException(409) for true duplicates, and returns
-    ``(tag_id, was_upsert=True)`` when an existing tag absorbed the request."""
-    for reference_id, reference_curie in reference_curies.items():
+def _create_topic_tets(db: Session, source_id: Optional[int], references: List[Tuple[int, str]],
+                       dry_run: bool, counts: Dict[str, int]) -> bool:
+    """Add the topic-only tag to each paper. Returns False when it gave up."""
+    consecutive_errors = 0
+    for reference_id, reference_curie in references:
+        if dry_run:
+            logger.info("DRY-RUN would tag %s", reference_curie)
+            counts["topic_tet_created"] += 1
+            continue
+        assert source_id is not None  # only a dry run runs without a source
         try:
-            _new_id, was_upsert = create_tag(db, _build_topic_tet_payload(reference_curie, source_id))
-        except HTTPException as e:
-            if e.status_code == 409:
+            _tag_id, was_upsert = create_tag(db, _build_topic_tet_payload(reference_curie, source_id))
+        except Exception as e:
+            db.rollback()
+            if isinstance(e, HTTPException) and e.status_code == 409:
                 counts["topic_tet_skipped_duplicate"] += 1
+                consecutive_errors = 0
                 continue
             counts["errors"] += 1
-            logger.warning(
-                "topic-only TET create failed for reference_id=%s: %s",
-                reference_id, e,
-            )
+            consecutive_errors += 1
+            logger.warning("topic-only TET create failed for reference_id=%s: %s", reference_id, e)
+            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                logger.error("Giving up tagging after %d consecutive failures", consecutive_errors)
+                return False
             continue
-        except Exception as e:
-            counts["errors"] += 1
-            logger.warning(
-                "topic-only TET create failed for reference_id=%s: %s",
-                reference_id, e,
-            )
-            continue
-        if was_upsert:
-            counts["topic_tet_skipped_duplicate"] += 1
-        else:
-            counts["topic_tet_created"] += 1
+        consecutive_errors = 0
+        counts["topic_tet_skipped_duplicate" if was_upsert else "topic_tet_created"] += 1
+    return True
 
 
-def load(
-    db: Optional[Session] = None,
-    pairs: Optional[Iterable[Tuple[str, str]]] = None,
-) -> Dict[str, int]:
+def load(db: Optional[Session] = None, pairs: Optional[Iterable[Tuple[str, str]]] = None,
+         dry_run: bool = False, limit: int = 0) -> Dict[str, int]:
+    """Bring the PDB links and tags in step with RCSB; ``pairs`` replaces the RCSB fetch.
+
+    ``counts["failed"]`` is 1 when something needs looking at.
+    """
     own_session = db is None
     if own_session:
         db = create_postgres_session(False)
     assert db is not None
     script_name = path.basename(__file__).replace(".py", "")
-    set_global_user_id(db, script_name)
-    counts = {
-        "created": 0,
-        "skipped_duplicate": 0,
-        "missing_reference": 0,
-        "errors": 0,
-        "deleted_stale": 0,
-        "topic_tet_created": 0,
-        "topic_tet_skipped_duplicate": 0,
-        "topic_tet_deleted_stale": 0,
-    }
-    # Many PDB entries cite the same paper; cache PMID -> (reference_id, curie)
-    # to avoid redundant DB lookups across the ~220K-pair stream.
-    pmid_cache: Dict[str, Optional[Tuple[int, str]]] = {}
-    # Tracks every PDB curie we'd assert this run. After the loop we diff
-    # against the DB and delete PDB cross_references no longer in this set
-    # (i.e. PDB entries removed from RCSB since the last run).
-    current_curies: Set[str] = set()
-    # reference_id -> reference_curie for every reference we've touched this
-    # run; used to (a) sync topic-only TETs, (b) drive stale TET cleanup.
-    current_reference_curies: Dict[int, str] = {}
+    counts = {"topic_tet_created": 0, "topic_tet_skipped_duplicate": 0, "topic_tet_removed": 0, "errors": 0}
     try:
-        source_id = get_or_create_source(db)
-        pair_iter = pairs if pairs is not None else fetch_pdb_pubmed_pairs()
-        for pdb_id, pmid in pair_iter:
-            if pmid not in pmid_cache:
-                reference_id = get_reference_id_by_pmid(db, pmid)
-                if reference_id is None:
-                    pmid_cache[pmid] = None
-                else:
-                    reference = db.query(ReferenceModel).filter_by(reference_id=reference_id).one()
-                    pmid_cache[pmid] = (reference_id, reference.curie)
-            cached = pmid_cache[pmid]
-            if cached is None:
-                counts["missing_reference"] += 1
-                continue
-            reference_id, reference_curie = cached
-            curie = f"{CURIE_PREFIX}:{pdb_id.upper()}"
-            current_curies.add(curie)
-            current_reference_curies[reference_id] = reference_curie
-            try:
-                cross_reference_crud.create(db, _build_xref_payload(reference_curie, pdb_id))
-                counts["created"] += 1
-            except HTTPException as e:
-                if e.status_code == 409:
-                    counts["skipped_duplicate"] += 1
-                else:
-                    counts["errors"] += 1
-                    logger.warning(
-                        "cross_reference create failed for PMID:%s / %s: %s",
-                        pmid, pdb_id, e.detail,
-                    )
-            except Exception as e:
-                counts["errors"] += 1
-                logger.warning(
-                    "cross_reference create failed for PMID:%s / %s: %s",
-                    pmid, pdb_id, e,
-                )
-
-        _sync_topic_tets(db, source_id, current_reference_curies, counts)
-
-        total_pairs_seen = (
-            counts["created"] + counts["skipped_duplicate"]
-            + counts["missing_reference"] + counts["errors"]
-        )
-        if total_pairs_seen >= PDB_CLEANUP_MIN_PAIRS:
-            counts["deleted_stale"] = _delete_stale_xrefs(db, current_curies)
-            counts["topic_tet_deleted_stale"] = _delete_stale_topic_tets(
-                db, source_id, set(current_reference_curies.keys()),
-            )
-        else:
-            logger.warning(
-                "Skipping stale cleanup: only %d pairs seen from RCSB "
-                "(below safety threshold %d). Set PDB_XREF_CLEANUP_MIN_PAIRS to override.",
-                total_pairs_seen, PDB_CLEANUP_MIN_PAIRS,
-            )
-
-        logger.info(
-            "PDB pipeline done: created=%d skipped_duplicate=%d missing_reference=%d "
-            "errors=%d deleted_stale=%d topic_tet_created=%d "
-            "topic_tet_skipped_duplicate=%d topic_tet_deleted_stale=%d",
-            counts["created"], counts["skipped_duplicate"],
-            counts["missing_reference"], counts["errors"], counts["deleted_stale"],
-            counts["topic_tet_created"], counts["topic_tet_skipped_duplicate"],
-            counts["topic_tet_deleted_stale"],
-        )
+        # before the database is touched: the fetch can take hours
+        complete = True
+        if pairs is None:
+            pairs, complete = fetch_pdb_pubmed_pairs()
+        pair_list = [(pdb_id.upper(), pmid) for pdb_id, pmid in pairs]
+        if len(pair_list) < PDB_CLEANUP_MIN_PAIRS:
+            logger.warning("Only %d pairs from RCSB, below PDB_XREF_CLEANUP_MIN_PAIRS=%d",
+                           len(pair_list), PDB_CLEANUP_MIN_PAIRS)
+            complete = False
+        if not dry_run:
+            set_global_user_id(db, script_name)
+        source_id = get_or_create_source(db, create=not dry_run)
+        links = sync_dataset_xrefs(db, CURIE_PREFIX, pair_list, script_name, complete=complete,
+                                   pages=[PAGE_REFERENCE], limit=limit, dry_run=dry_run)
+        failed = links.failed or not complete
+        references = _references_to_tag(db, source_id, links.first_link_reference_ids)
+        if not _create_topic_tets(db, source_id, references, dry_run, counts):
+            failed = True
+        if source_id is not None:
+            counts["topic_tet_removed"], allowed = remove_topic_tags_without_links(
+                db, source_id, CURIE_PREFIX, dry_run)
+            failed = failed or not allowed
+        counts["errors"] += links.errors
+        counts.update(added=links.added, removed=links.removed, unchanged=links.unchanged, failed=int(failed))
+        logger.info("PDB links%s: %s", " (dry run)" if dry_run else "", links.summary())
+        logger.info("PDB topic tags%s: created=%d skipped_duplicate=%d removed=%d; errors=%d failed=%d",
+                    " (dry run)" if dry_run else "", counts["topic_tet_created"],
+                    counts["topic_tet_skipped_duplicate"], counts["topic_tet_removed"],
+                    counts["errors"], counts["failed"])
         return counts
     finally:
         if own_session:
             db.close()
 
 
-if __name__ == "__main__":
-    load()
+def main() -> None:  # pragma: no cover
+    parser = argparse.ArgumentParser(description="Load PDB links and the protein-structure topic tag from RCSB.")
+    parser.add_argument("--dry-run", action="store_true", help="log the changes but write nothing")
+    parser.add_argument("--limit", type=int, default=0, help="add at most this many links (0 = no cap)")
+    args = parser.parse_args()
+    if load(dry_run=args.dry_run, limit=args.limit)["failed"]:
+        sys.exit(1)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

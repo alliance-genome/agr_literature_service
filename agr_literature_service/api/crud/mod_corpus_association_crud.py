@@ -51,14 +51,14 @@ def add_corpus_entry_workflow_tags(db: Session, reference_id: int, mod_id: int,
     classifiers, so neither waits on a PDF.
 
     A tag is skipped when the reference already sits in ANY state of that tag's
-    own workflow, not merely when it holds that exact tag. destroy() removes only
-    the file-needed tag, so a reference whose probe classification had already
-    moved to ATP:0000383 survives a destroy; guarding on the exact tag would then
-    let create() add ATP:0000380 alongside it, leaving two states of one workflow
-    and making the next status read for that process raise MultipleResultsFound
-    (a 500) via _get_current_workflow_tag_db_obj's .one_or_none(). patch() and
-    batch_update_corpus() are unaffected either way -- both call
-    delete_workflow_tags() on the way out of the corpus.
+    own workflow, not merely when it holds that exact tag: a reference whose
+    probe classification had already moved to ATP:0000383 (e.g. a tag left from
+    before destroy() removed the MOD's workflow tags, SCRUM-7077) would otherwise
+    get ATP:0000380 alongside it, leaving two states of one workflow and making
+    the next status read for that process raise MultipleResultsFound (a 500) via
+    _get_current_workflow_tag_db_obj's .one_or_none(). destroy(), patch() and
+    batch_update_corpus() all remove the MOD's workflow tags on the way out of
+    the corpus.
 
     The caller is responsible for committing.
     """
@@ -132,18 +132,21 @@ def create(db: Session, mod_corpus_association: ModCorpusAssociationSchemaPost) 
     return int(db_obj.mod_corpus_association_id)
 
 
-def delete_workflow_tag_if_file_needed(db, reference, mod):
-    if mod:
-        current_file_upload_status = get_current_workflow_status(db, str(reference.reference_id),
-                                                                 "ATP:0000140",
-                                                                 mod_abbreviation=mod.abbreviation)
-        if current_file_upload_status == file_needed_tag_atp_id:
-            cur_workflow_tag = db.query(WorkflowTagModel).filter(
-                WorkflowTagModel.reference_id == reference.reference_id,
-                WorkflowTagModel.mod_id == mod.mod_id,
-                WorkflowTagModel.workflow_tag_id == file_needed_tag_atp_id).first()
-            db.delete(cur_workflow_tag)
-            db.commit()
+def delete_mod_workflow_tags(db: Session, reference_id: int, mod_id: int) -> int:
+    """Delete every workflow tag the MOD has on the reference; returns how many.
+
+    Used when the MOD's corpus association itself is deleted (SCRUM-7077): with
+    no association left the reference is in no state of the MOD's workflows, so
+    tags such as "files uploaded" or "manual indexing needed" would otherwise
+    stay behind with nothing to show them. Rows are deleted through the ORM so
+    the version history records who removed them. The caller commits.
+    """
+    tags = db.query(WorkflowTagModel).filter(
+        WorkflowTagModel.reference_id == reference_id,
+        WorkflowTagModel.mod_id == mod_id).all()
+    for tag in tags:
+        db.delete(tag)
+    return len(tags)
 
 
 def destroy(db: Session, mod_corpus_association_id: int) -> None:
@@ -158,7 +161,7 @@ def destroy(db: Session, mod_corpus_association_id: int) -> None:
     if not mod_corpus_association:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"ModCorpusAssociation with mod_corpus_association_id {mod_corpus_association_id} not found")
-    delete_workflow_tag_if_file_needed(db, mod_corpus_association.reference, mod_corpus_association.mod)
+    delete_mod_workflow_tags(db, mod_corpus_association.reference_id, mod_corpus_association.mod_id)
     db.delete(mod_corpus_association)
     db.commit()
     return None

@@ -80,9 +80,11 @@ class ReferenceModReferencetypeAssociationModel(Base, AuditedModel):
         primary_key=True
     )
 
+    # NOT NULL + ON DELETE CASCADE (SCRUM-7059): a reference's rows go with it
     reference_id: Column = Column(
-        ForeignKey("reference.id"),
+        ForeignKey("reference.id", ondelete="CASCADE"),
         index=True,
+        nullable=False
     )
 
     mod_referencetype_id: Column = Column(

@@ -1,5 +1,5 @@
 import gzip
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from agr_literature_service.lit_processing.data_ingest.interaction import load_interaction_papers as lip
 
@@ -132,3 +132,29 @@ class TestLoadDataCurationStatusDisabled:
         # curation-status marking is commented out until WB is ready, so the
         # report is exactly what check_pmids_and_compose_message returned
         assert message == "msg"
+
+
+class TestLoadDataWhenAPaperIsNotAdded:
+    def test_the_added_papers_are_finished(self, tmp_path, monkeypatch):
+        """SCRUM-7142: the added papers get their XML and md5sums, the failed one does not."""
+        monkeypatch.setenv("ENV_STATE", "prod")
+        for pmid in ("11", "12"):
+            (tmp_path / f"{pmid}.xml").write_text("<xml/>")
+        mocks = {name: MagicMock() for name in (
+            "create_postgres_session", "set_global_user_id", "clean_up_tmp_directories", "download_pubmed_xml",
+            "generate_json", "sanitize_pubmed_json_list", "upload_xml_file_to_s3", "add_md5sum_to_database")}
+        error = ValueError("curie already used")
+        failed_inserts = []
+        with patch.multiple(
+                MODULE, **mocks, xml_path=f"{tmp_path}/",
+                extract_pmids=MagicMock(return_value=("INTERACTION-MOL_WB.tsv.gz", {"11", "12"}, {})),
+                retrieve_all_pmids=MagicMock(return_value=[]),
+                get_mod_papers=MagicMock(return_value=(set(), set())),
+                check_pmids_and_compose_message=MagicMock(return_value="msg"),
+                post_references=MagicMock(
+                    side_effect=lambda _path, failed_inserts: failed_inserts.append(("PMID:11", error)))):
+            assert lip.load_data("WB", "MOL", set(), "", failed_inserts) == "msg"
+
+        mocks["upload_xml_file_to_s3"].assert_called_once_with("12", "latest")
+        assert mocks["add_md5sum_to_database"].call_args.args[2] == {"12"}
+        assert failed_inserts == [("PMID:11", error)]

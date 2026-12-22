@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from multiprocessing import Process, Manager, Lock
 
 from agr_literature_service.api import database
-from agr_literature_service.api.crud import cross_reference_crud, reference_crud
+from agr_literature_service.api.crud import cross_reference_crud, reference_crud, reference_history_crud
 from agr_literature_service.api.s3 import download
 from agr_literature_service.api.deps import s3_auth
 from agr_literature_service.api.schemas import (ReferenceSchemaPost, ReferenceSchemaShow,
@@ -220,6 +220,23 @@ def show_versions(curie_or_reference_id: str,
                   user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
                   db: Session = db_session):
     return reference_crud.show_changesets(db, curie_or_reference_id)
+
+
+@router.get('/{curie_or_reference_id}/history',
+            status_code=200)
+def show_history(curie_or_reference_id: str,
+                 mod_abbreviation: Optional[str] = None,
+                 category: Optional[str] = None,
+                 user: Optional[Dict[str, Any]] = Security(get_authenticated_user),
+                 db: Session = db_session):
+    """What happened to the paper and who did it (SCRUM-1117): a summary (when and how it came in, corpus
+    decision per MOD, current workflow tags) and a timeline, oldest first, of changes to the reference, its
+    corpus associations, workflow tags, files, cross references and MOD reference types.
+
+    mod_abbreviation keeps that MOD's events and those that belong to no MOD; category is a comma-separated
+    subset of reference, corpus, workflow, file, cross_reference, reference_type."""
+    categories = [c.strip() for c in category.split(",") if c.strip()] if category else None
+    return reference_history_crud.get_reference_history(db, curie_or_reference_id, mod_abbreviation, categories)
 
 
 @router.get(

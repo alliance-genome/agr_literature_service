@@ -1,7 +1,7 @@
 import argparse
 import logging
 import requests
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from os import environ, path
 from dotenv import load_dotenv
 from agr_literature_service.lit_processing.utils.sqlalchemy_utils import create_postgres_session
@@ -10,7 +10,8 @@ from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.get_pubmed_
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.xml_to_json import generate_json
 from agr_literature_service.lit_processing.utils.db_read_utils import retrieve_all_pmids
 from agr_literature_service.lit_processing.utils.report_utils import send_report
-from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references
+from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references, \
+    raise_failed_inserts, without_failed_inserts
 from agr_literature_service.lit_processing.utils.s3_utils import upload_xml_file_to_s3
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.pubmed_search_new_references \
     import add_md5sum_to_database
@@ -46,11 +47,14 @@ xml_path = base_path + "pubmed_xml/"
 log_path = environ.get("LOG_PATH", "")
 
 
-def load_goa_human_papers() -> str:  # pragma: no cover
+def load_goa_human_papers(failed_inserts: Optional[List] = None) -> str:  # pragma: no cover
     """
     Main function to load GOA human papers into the database.
     Downloads the HUMAN-uniprot.gaf.gz file, extracts PMIDs, loads new papers,
     and associates them with the AGR MOD.
+
+    Args:
+        failed_inserts: list that gets the papers that could not be added (see post_references)
 
     Returns:
         str: Message for the Slack report
@@ -98,10 +102,10 @@ def load_goa_human_papers() -> str:  # pragma: no cover
         sanitize_pubmed_json_list(new_pmids, [inject_object])
 
         json_filepath = base_path + 'sanitized_reference_json/REFERENCE_PUBMED_PMID.json'
-        post_references(json_filepath)
+        post_references(json_filepath, failed_inserts=failed_inserts)
 
         # Track successfully loaded PMIDs and upload XML to S3
-        for pmid in new_pmids:
+        for pmid in without_failed_inserts(new_pmids, failed_inserts or []):
             if path.exists(xml_path + pmid + ".xml"):
                 pmids_loaded.add(pmid)
                 if environ.get('ENV_STATE') and environ['ENV_STATE'] == 'prod':
@@ -252,10 +256,12 @@ if __name__ == "__main__":  # pragma: no cover
     )
     args = parser.parse_args()
 
-    message = load_goa_human_papers()
+    failed_inserts: List = []
+    message = load_goa_human_papers(failed_inserts)
 
     if not args.no_slack:
         send_slack_report(message)
     else:
         logger.info("Slack report disabled. Message content:")
         logger.info(message)
+    raise_failed_inserts(failed_inserts)

@@ -1,13 +1,15 @@
-"""One-off backfill that attaches GEO Series (GSE) cross-references to existing
-References. For every Reference that has a PMID cross-reference, queries NCBI
-elink/esummary for linked GDS records and inserts any missing GEO xrefs.
+"""Attach GEO Series (GSE) cross-references to References.
 
-Safe to re-run: a Reference already carrying a given `GEO:GSE...` row is
-skipped, and the new partial index (post-migration a3f7c1d8b4e2) allows
-multiple GEO rows per Reference.
+``--sync`` (the weekly cron, SCRUM-6848) reads GEO's complete list of series and their
+papers and writes only the differences: links GEO added since, whatever the age of the
+paper, and links GEO no longer has. See dataset_xref_sync for what it leaves alone.
+
+Without ``--sync`` it looks up the papers it is given (all, one MOD's, or those added in
+the last N days) and only adds links. Both can be re-run safely.
 """
 import argparse
 import logging
+import os
 import sys
 from datetime import datetime, timedelta
 from os import path
@@ -22,11 +24,22 @@ from agr_literature_service.api.models import CrossReferenceModel, ReferenceMode
 from agr_literature_service.api.schemas.cross_reference_schemas import CrossReferenceSchemaPost
 from agr_literature_service.api.user import set_global_user_id
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.get_geo_links import (
+    fetch_all_geo_series_pmids,
     get_geo_accessions_for_pmids_with_split,
 )
+from agr_literature_service.lit_processing.data_ingest.utils.dataset_xref_sync import sync_dataset_xrefs
 from agr_literature_service.lit_processing.utils.sqlalchemy_utils import create_postgres_session
 
 logger = logging.getLogger(__name__)
+
+# A paper with more series than this is left alone: the list would be no use on its page.
+# Only consortium papers get there (ENCODE, PMID:22955616, has about 20,000); the next
+# largest in the ABC has 129.
+MAX_SERIES_PER_REFERENCE = 500
+# Fewer series than this from GEO means a bad answer, not a real change (~235,000 today).
+MIN_SERIES = int(os.environ.get("GEO_XREF_MIN_SERIES", "100000"))
+# A few unread series only postpone the removals to next week; more than this is a failure.
+MAX_UNREAD_PERCENT = 1
 
 
 def _configure_logging(log_file: str = "") -> None:
@@ -59,8 +72,7 @@ def _references_with_pmid(db: Session, mod_abbreviation: str = "", limit: int = 
     """Return [(reference_id, reference_curie, pmid), ...] for refs with a PMID xref.
 
     `since_days`, when > 0, restricts the result to References whose PMID
-    cross-reference row was created within the last N days. The weekly cron
-    uses this to process only recently-added papers.
+    cross-reference row was created within the last N days.
     """
     q = (db.query(ReferenceModel.reference_id, ReferenceModel.curie, CrossReferenceModel.curie)
          .join(CrossReferenceModel, CrossReferenceModel.reference_id == ReferenceModel.reference_id)
@@ -175,19 +187,47 @@ def backfill(mod_abbreviation: str = "",
     return stats
 
 
+def sync(dry_run: bool = False, limit: int = 0) -> bool:
+    """Bring the GEO links in step with GEO. Returns False when something needs looking at."""
+    pairs, expected, read = fetch_all_geo_series_pmids()
+    plausible = expected >= MIN_SERIES and expected - read <= expected * MAX_UNREAD_PERCENT / 100
+    if not plausible:
+        logger.error("Suspect GEO list: read %d of %d series (at least %d expected)", read, expected, MIN_SERIES)
+    db = create_postgres_session(False)
+    try:
+        script_name = path.basename(__file__).replace(".py", "")
+        if not dry_run:
+            set_global_user_id(db, script_name)
+        result = sync_dataset_xrefs(db, "GEO", pairs, script_name, complete=plausible and read == expected,
+                                    max_per_reference=MAX_SERIES_PER_REFERENCE, limit=limit, dry_run=dry_run)
+    finally:
+        db.close()
+    logger.info("GEO links%s: %s", " (dry run)" if dry_run else "", result.summary())
+    return plausible and not result.failed
+
+
 def main() -> None:  # pragma: no cover
     parser = argparse.ArgumentParser(description="Backfill GEO:GSE cross-references for References with a PMID.")
+    parser.add_argument("--sync", action="store_true",
+                        help="Compare with GEO's complete list and write only the differences (the weekly cron); "
+                             "takes only --limit, --dry-run and --log-file")
     parser.add_argument("--mod", default="", help="Only process References belonging to this MOD (e.g. ZFIN)")
-    parser.add_argument("--limit", type=int, default=0, help="Cap the number of References processed (0 = no cap)")
+    parser.add_argument("--limit", type=int, default=0, help="Cap the number of References processed, or with --sync of links added (0 = no cap)")
     parser.add_argument("--batch-size", type=int, default=200,
                         help="PMIDs per elink call (default 200)")
     parser.add_argument("--since-days", type=int, default=0,
                         help="Only process References whose PMID xref was added in the last N days "
-                             "(0 = no time filter). Weekly cron uses --since-days 7.")
+                             "(0 = no time filter)")
     parser.add_argument("--dry-run", action="store_true", help="Log intended inserts but write nothing")
     parser.add_argument("--log-file", default="", help="Optional path to also write logs to a file")
     args = parser.parse_args()
+    if args.sync and (args.mod or args.since_days):
+        parser.error("--sync covers every paper: it can't be combined with --mod or --since-days")
     _configure_logging(args.log_file)
+    if args.sync:
+        if not sync(dry_run=args.dry_run, limit=args.limit):
+            sys.exit(1)
+        return
     backfill(mod_abbreviation=args.mod, limit=args.limit,
              batch_size=args.batch_size, dry_run=args.dry_run,
              since_days=args.since_days)

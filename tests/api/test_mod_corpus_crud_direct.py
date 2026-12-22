@@ -3,8 +3,12 @@ Direct unit tests for mod_corpus_association_crud create/patch/destroy/show
 paths that the API-level tests don't exercise (MOD-specific indexing tags,
 error branches). Workflow/TET/xref helpers are mocked.
 """
-import pytest
+import importlib.util
+from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
+
+import pytest
 from fastapi import HTTPException
 
 from agr_literature_service.api.crud import mod_corpus_association_crud as mca_crud
@@ -19,8 +23,20 @@ from agr_literature_service.lit_processing.tests.mod_populate_load import popula
 from ..fixtures import db # noqa
 from ..fixtures import load_name_to_atp_and_relationships_mock
 
+# ticket-prefixed file name, so load it by path (see test_merge_doi_pmid_duplicates)
+_CLEANUP = (
+    Path(__file__).resolve().parents[2]
+    / "agr_literature_service" / "lit_processing" / "oneoff_scripts"
+    / "SCRUM-7077_delete_workflow_tags_without_corpus_association.py"
+)
+_spec = importlib.util.spec_from_file_location("delete_workflow_tags_without_corpus_association", _CLEANUP)
+assert _spec is not None and _spec.loader is not None
+cleanup = importlib.util.module_from_spec(_spec)
+cast(Any, _spec.loader).exec_module(cleanup)
+
 HELPERS = "agr_literature_service.api.crud.mod_corpus_association_crud"
 FILE_NEEDED = "ATP:0000141"
+FILE_UPLOADED = "ATP:0000134"
 SGD_INDEX = "ATP:0000274"
 SGD_INDEX_COMPLETE = "ATP:0000275"
 MANUAL_INDEXING = "ATP:0000273"
@@ -116,10 +132,10 @@ class TestCreate:
         assert {ZFIN_INDEX, ZFIN_MOLECULAR_PROBE} <= tags
 
     def test_zfin_corpus_skips_tags_whose_workflow_already_started(self, seeded): # noqa
-        """SCRUM-5764: destroy() removes only the file-needed tag, so a reference whose
-        probe classification already moved on survives a destroy. Re-creating the
-        corpus association must not add ATP:0000380 alongside ATP:0000383 -- two
-        states of one workflow make the next status read raise MultipleResultsFound.
+        """SCRUM-5764: a reference whose probe classification already moved on (e.g. a
+        tag left from before destroy() removed the MOD's tags, SCRUM-7077) must not get
+        ATP:0000380 alongside ATP:0000383 when it re-enters the corpus -- two states of
+        one workflow make the next status read raise MultipleResultsFound.
         """
         db, ref = seeded  # noqa
         mod_id = db.query(ModModel.mod_id).filter(ModModel.abbreviation == "ZFIN").scalar()
@@ -217,21 +233,46 @@ class TestCreate:
 
 class TestDestroy:
 
-    def test_destroy_removes_file_needed_tag(self, seeded): # noqa
+    def test_destroy_removes_every_workflow_tag_of_the_mod(self, seeded): # noqa
+        """SCRUM-7077: deleting the association (the biblio editor's delete) removes all of
+        the MOD's workflow tags on the paper, not only "file needed"; other MODs keep theirs."""
         db, ref = seeded  # noqa
-        mod = _mod(db, "WB")
-        mca = _mca(db, ref, mod, corpus=True)
-        db.add(WorkflowTagModel(reference_id=ref.reference_id, mod_id=mod.mod_id,
-                                workflow_tag_id=FILE_NEEDED))
+        wb, sgd = _mod(db, "WB"), _mod(db, "SGD")
+        mca = _mca(db, ref, wb, corpus=True)
+        _mca(db, ref, sgd, corpus=True)
+        for tag in (FILE_UPLOADED, SGD_INDEX, WB_AUTHOR_PERSON_IN_PROGRESS):
+            db.add(WorkflowTagModel(reference_id=ref.reference_id, mod_id=wb.mod_id, workflow_tag_id=tag))
+        db.add(WorkflowTagModel(reference_id=ref.reference_id, mod_id=sgd.mod_id, workflow_tag_id=SGD_INDEX))
         db.commit()
-        with patch(f"{HELPERS}.get_current_workflow_status", return_value=FILE_NEEDED):
-            mca_crud.destroy(db, mca.mod_corpus_association_id)
+
+        mca_crud.destroy(db, mca.mod_corpus_association_id)
+
         assert db.query(ModCorpusAssociationModel).filter(
             ModCorpusAssociationModel.mod_corpus_association_id == mca.mod_corpus_association_id
         ).first() is None
-        assert db.query(WorkflowTagModel).filter(
-            WorkflowTagModel.workflow_tag_id == FILE_NEEDED,
-            WorkflowTagModel.reference_id == ref.reference_id).first() is None
+        left = {(t.mod_id, t.workflow_tag_id) for t in db.query(WorkflowTagModel).filter(
+            WorkflowTagModel.reference_id == ref.reference_id).all()}
+        assert left == {(sgd.mod_id, SGD_INDEX)}
+
+    def test_oneoff_deletes_only_tags_without_an_association(self, seeded): # noqa
+        db, ref = seeded  # noqa
+        wb, sgd, zfin = _mod(db, "WB"), _mod(db, "SGD"), _mod(db, "ZFIN")
+        _mca(db, ref, sgd, corpus=False)          # outside corpus, but still associated
+        for mod, tag in ((wb, FILE_UPLOADED), (wb, SGD_INDEX), (sgd, SGD_INDEX), (zfin, ZFIN_INDEX)):
+            db.add(WorkflowTagModel(reference_id=ref.reference_id, mod_id=mod.mod_id, workflow_tag_id=tag))
+        db.commit()
+
+        counts, pairs = cleanup.run(db, apply=False)
+        assert (dict(counts), pairs) == ({f"WB {FILE_UPLOADED}": 1, f"WB {SGD_INDEX}": 1,
+                                          f"ZFIN {ZFIN_INDEX}": 1}, 2)
+        assert db.query(WorkflowTagModel).filter(WorkflowTagModel.reference_id == ref.reference_id).count() == 4
+
+        counts, pairs = cleanup.run(db, apply=True)
+        assert (sum(counts.values()), pairs) == (3, 2)
+        left = {(t.mod_id, t.workflow_tag_id) for t in db.query(WorkflowTagModel).filter(
+            WorkflowTagModel.reference_id == ref.reference_id).all()}
+        assert left == {(sgd.mod_id, SGD_INDEX)}
+        assert cleanup.run(db, apply=False) == ({}, 0)
 
     def test_destroy_unknown_raises_404(self, seeded): # noqa
         db, _ = seeded  # noqa

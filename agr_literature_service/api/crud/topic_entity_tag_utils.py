@@ -1,6 +1,6 @@
 import logging
 from os import environ
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set
 import requests
 from cachetools import TTLCache
 from fastapi import HTTPException
@@ -111,47 +111,31 @@ def add_source_obj_to_db_session(db: Session, source: Dict):
     return source_obj
 
 
-def get_sorted_column_values(reference_id: int, db: Session, column_name: str, desc: bool = False):
+def get_sorted_column_values(reference_id: int, db: Session, column_name: str, desc: bool = False,
+                             curie_name_map: Optional[Dict[str, str]] = None):
+    """The paper's distinct values in a name-sorted column, ordered by their names
+    (case-insensitively; WB strain names are upper case, genes and alleles lower).
 
+    For "entity" the caller passes the curie -> name map the table displays
+    (topic_entity_tag_crud.build_curie_to_name_map), which resolves names per
+    entity_id_validation and entity type name (SCRUM-7001); an entity with no name
+    there sorts by its curie. The other columns are looked up here (ATP terms or
+    species).
+    """
     if column_name == "entity":
-        results = (
-            db.query(
-                TopicEntityTagModel.entity,
-                TopicEntityTagModel.entity_type
-            )
-            .filter_by(reference_id=reference_id)
-            .distinct()
-            .all()
-        )
-        entity_type_to_entities: Dict[str, List[str]] = {}
-        for result in results:
-            if result.entity_type in entity_type_to_entities:
-                entity_type_to_entities[result.entity_type].append(result.entity)
-            else:
-                entity_type_to_entities[result.entity_type] = [result.entity]
-        curie_name_map = _get_map_abc_entity_curies_to_names(db, entity_type_to_entities)
+        names = curie_name_map or {}
+        entities = db.query(TopicEntityTagModel.entity).filter(
+            TopicEntityTagModel.reference_id == reference_id).distinct()
+        curie_name_map = {entity[0]: names.get(entity[0]) or entity[0] for entity in entities if entity[0]}
     else:
         curies = db.query(getattr(TopicEntityTagModel, column_name)).filter(
             TopicEntityTagModel.reference_id == reference_id).distinct()
         category = "atpterm" if column_name != "species" else "species"
         curie_name_map = map_curies_to_names(category, [curie[0] for curie in curies if curie[0]])
 
-    return [curie for name, curie in sorted([(value, key) for key, value in curie_name_map.items()],
-                                            key=lambda x: x[0], reverse=desc)]
-
-
-def _get_map_abc_entity_curies_to_names(db, entity_type_to_entities):
-
-    entity_curie_to_name_map = {}
-    for entity_type in entity_type_to_entities:
-        entity_curies = entity_type_to_entities[entity_type]
-        curie_to_name_map = map_curies_to_names(entity_type, entity_curies)
-        entity_curie_to_name_map.update(curie_to_name_map)
-
-    """
-    {'SGD:S000001085': 'DOG2', 'SGD:S000001086': 'DOG1', 'SGD:S000001855': 'ACT1', 'SGD:S000002592': 'ATC1', 'WB:WBGene00003001': 'lin-12', 'ZFIN:ZDB-GENE-000607-29': 'id:ibd5038', 'ZFIN:ZDB-GENE-000816-1': 'fgfr3', 'ZFIN:ZDB-GENE-980526-255': 'fgfr1a', 'ZFIN:ZDB-GENE-980526-488': 'fgfr4', 'ZFIN:ZDB-GENE-990415-72': 'fgf8a', 'ZFIN:ZDB-GENE-991228-4': 'etv5b'}
-    """
-    return entity_curie_to_name_map
+    return [curie for curie, name in sorted(curie_name_map.items(),
+                                            key=lambda item: (str(item[1]).casefold(), item[0]),
+                                            reverse=desc)]
 
 
 def _get_map_sgd_curies_to_names(curies_category, curies):  # pragma: no cover

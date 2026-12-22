@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest import pubmed_search_new_references
 from agr_literature_service.lit_processing.utils.report_utils import send_pubmed_search_report
 
@@ -25,6 +27,42 @@ class TestQueryModsWhenPubmedIsDown:
 
         mock_report.assert_called_once()
         assert mock_report.call_args.kwargs['failed_mods'] == ['SGD', 'XB']
+
+
+class TestQueryModsWhenAPaperIsNotAdded:
+
+    def test_the_other_papers_and_mods_are_finished_before_the_job_fails(self):
+        """SCRUM-7142: a paper that could not be added used to skip the XML upload and md5sums of the
+        added ones, the other MODs and the report."""
+        def post_references(_json_path, failed_inserts):
+            if not failed_inserts:
+                failed_inserts.append(("PMID:11", ValueError("curie already used")))
+
+        mocks = {name: MagicMock() for name in (
+            "update_resource_pubmed_nlm", "set_global_user_id", "add_mca_to_existing_references",
+            "download_pubmed_xml", "generate_json", "refresh_pmids_from_pubmed", "upload_xml_file_to_s3",
+            "add_md5sum_to_database", "set_pmid_list", "mark_false_positive_papers_as_out_of_corpus",
+            "process_retracted_papers", "send_pubmed_search_report")}
+        with patch.multiple(
+                MODULE, **mocks,
+                sqlalchemy_load_ref_xref=MagicMock(return_value=({}, {}, {})),
+                get_db=MagicMock(side_effect=lambda: iter([MagicMock()])),
+                get_mod_abbreviations=MagicMock(return_value=["SGD", "XB"]),
+                get_pmids_from_exclude_list=MagicMock(return_value=set()),
+                query_pubmed_for_mod=MagicMock(side_effect=[["11", "12"], ["13"]]),
+                get_pmid_association_to_mod_via_reference=MagicMock(
+                    side_effect=lambda _db, pmids, _mod: {pmid: (None, None) for pmid in pmids}),
+                check_handle_duplicate=MagicMock(return_value=(None, None, [], [])),
+                sanitize_pubmed_json_list=MagicMock(return_value=[]),
+                post_references=MagicMock(side_effect=post_references)):
+            with pytest.raises(RuntimeError, match="first PMID:11: ValueError: curie already used"):
+                pubmed_search_new_references.query_mods(None, None)
+
+        assert [call.args[0] for call in mocks["upload_xml_file_to_s3"].call_args_list] == ["12", "13"]
+        assert [call.args[1:] for call in mocks["add_md5sum_to_database"].call_args_list] == \
+            [("SGD", ["12"]), ("XB", ["13"])]
+        mocks["process_retracted_papers"].assert_called_once()
+        mocks["send_pubmed_search_report"].assert_called_once()
 
 
 class TestSendPubmedSearchReport:

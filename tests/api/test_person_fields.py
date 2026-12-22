@@ -8,6 +8,10 @@ from fastapi import status
 
 from agr_literature_service.api.main import app
 from agr_literature_service.api.crud import person_crud
+from agr_literature_service.api.models import VocabularyTermAbcModel
+from agr_literature_service.lit_processing.tests.vocabulary_populate_load import (
+    populate_test_vocabularies,
+)
 from ..fixtures import db  # noqa
 from .fixtures import auth_headers  # noqa
 
@@ -24,9 +28,21 @@ def test_person_id(db, auth_headers):  # noqa
         yield fetched.json()["person_id"]
 
 
+@pytest.fixture
+def countries(db):  # noqa
+    """Seed the vocabularies; return the country term ids by name (SCRUM-6260)."""
+    populate_test_vocabularies(db)
+    return {n: i for i, n in db.query(VocabularyTermAbcModel.vocabulary_term_abc_id,
+                                       VocabularyTermAbcModel.name)}
+
+
+def _country(countries, name):
+    return {"value": countries[name], "label": name, "is_obsolete": False}
+
+
 class TestPersonFields:
 
-    def test_create_person_with_all_new_fields(self, auth_headers):  # noqa
+    def test_create_person_with_all_new_fields(self, countries, auth_headers):  # noqa
         with TestClient(app) as client:
             payload = {
                 "display_name": "Full Fields Person",
@@ -35,7 +51,7 @@ class TestPersonFields:
                 "city": "Davis",
                 "state": "CA",
                 "postal_code": "95616",
-                "country": "USA",
+                "country": countries["United States of America"],
                 "street_address": "123 Main St",
             }
             res = client.post("/person/", json=payload, headers=auth_headers)
@@ -50,7 +66,7 @@ class TestPersonFields:
             assert body["city"] == "Davis"
             assert body["state"] == "CA"
             assert body["postal_code"] == "95616"
-            assert body["country"] == "USA"
+            assert body["country"] == _country(countries, "United States of America")
             assert body["street_address"] == "123 Main St"
             assert body["address_last_updated"] is not None
 
@@ -180,11 +196,11 @@ class TestPersonFields:
             assert fetched.json()["city"] == "New York"
             assert fetched.json()["address_last_updated"] is not None
 
-    def test_patch_multiple_address_fields(self, auth_headers, test_person_id):  # noqa
+    def test_patch_multiple_address_fields(self, countries, auth_headers, test_person_id):  # noqa
         with TestClient(app) as client:
             res = client.patch(
                 f"/person/{test_person_id}",
-                json={"city": "London", "state": "England", "country": "UK"},
+                json={"city": "London", "state": "England", "country": countries["United Kingdom"]},
                 headers=auth_headers,
             )
             assert res.status_code == status.HTTP_200_OK
@@ -193,7 +209,7 @@ class TestPersonFields:
             body = fetched.json()
             assert body["city"] == "London"
             assert body["state"] == "England"
-            assert body["country"] == "UK"
+            assert body["country"] == _country(countries, "United Kingdom")
             assert body["address_last_updated"] is not None
 
     def test_patch_non_address_field_no_timestamp_change(self, auth_headers):  # noqa
@@ -217,7 +233,7 @@ class TestPersonFields:
             fetched = client.get(f"/person/{person_id}", headers=auth_headers)
             assert fetched.json()["address_last_updated"] is None
 
-    def test_show_person_includes_new_fields(self, auth_headers):  # noqa
+    def test_show_person_includes_new_fields(self, countries, auth_headers):  # noqa
         with TestClient(app) as client:
             payload = {
                 "display_name": "Show Fields Person",
@@ -226,7 +242,7 @@ class TestPersonFields:
                 "city": "Cambridge",
                 "state": "MA",
                 "postal_code": "02139",
-                "country": "USA",
+                "country": countries["United States of America"],
                 "street_address": "77 Mass Ave",
                 "biography_research_interest": "Studies ion channels.",
             }
@@ -442,7 +458,7 @@ class TestPersonFields:
                 fetched = client.get(f"/person/{person_id}", headers=auth_headers)
                 assert fetched.json()["privacy"] == privacy_value
 
-    def test_create_person_with_fields_and_inline_collections(self, auth_headers):  # noqa
+    def test_create_person_with_fields_and_inline_collections(self, countries, auth_headers):  # noqa
         """POST /person/ with all person fields AND inline names, emails, cross_references, notes."""
         with TestClient(app) as client:
             multiline_note = "Initial note line one.\nLine two of the same note."
@@ -453,7 +469,7 @@ class TestPersonFields:
                 "city": "Seattle",
                 "state": "WA",
                 "postal_code": "98101",
-                "country": "USA",
+                "country": countries["United States of America"],
                 "street_address": "1 Pine St",
                 "biography_research_interest": "Studies zebrafish development.",
                 "names": [
@@ -492,7 +508,7 @@ class TestPersonFields:
             assert body["city"] == "Seattle"
             assert body["state"] == "WA"
             assert body["postal_code"] == "98101"
-            assert body["country"] == "USA"
+            assert body["country"] == _country(countries, "United States of America")
             assert body["street_address"] == "1 Pine St"
             assert body["biography_research_interest"] == "Studies zebrafish development."
             # Address timestamp bumped because address fields were provided

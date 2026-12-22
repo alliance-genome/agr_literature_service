@@ -1,4 +1,4 @@
-from typing import Dict
+from typing import Any, Dict, Optional
 from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, String, UniqueConstraint, text
 from sqlalchemy.orm import relationship
 from agr_literature_service.api.database.base import Base
@@ -33,3 +33,10 @@ class VocabularyTermAbcModel(Base, AuditedModel):
         back_populates="term",
         cascade="all, delete-orphan",
     )
+
+
+def term_ref(term: Optional[VocabularyTermAbcModel]) -> Optional[Dict[str, Any]]:
+    """A term as the {value, label, is_obsolete} object the API returns, or None."""
+    if term is None:
+        return None
+    return {"value": term.vocabulary_term_abc_id, "label": term.name, "is_obsolete": term.is_obsolete}

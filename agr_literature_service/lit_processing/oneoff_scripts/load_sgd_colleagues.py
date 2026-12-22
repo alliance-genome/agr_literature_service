@@ -122,6 +122,7 @@ from os import path
 from typing import Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import text
+from sqlalchemy.orm import object_session
 
 from agr_literature_service.api.models import (
     PersonModel,
@@ -133,6 +134,9 @@ from agr_literature_service.api.models import (
     LaboratoryPersonModel,
     LaboratoryCrossReferenceModel,
     PersonLineageModel,
+)
+from agr_literature_service.api.crud.country_vocabulary import (
+    COUNTRY_VOCAB, UK_NATIONS, fold,
 )
 from agr_literature_service.api.schemas import PersonPersonRole
 from agr_literature_service.api.user import set_global_user_id
@@ -169,6 +173,13 @@ COLLABORATOR_OF = PersonPersonRole.collaborator_of.value
 PERSON_HAS_PRIVACY = hasattr(PersonModel, "privacy")
 
 COMMIT_BATCH = 200
+
+# folded country name or synonym -> "country" vocabulary term id (SCRUM-6260),
+# read from the vocabulary tables once; SGD country text no term matches is left
+# unset and listed at the end of the run.
+_COUNTRY_IDS: Dict[str, int] = {}
+UNKNOWN_COUNTRIES: Dict[str, int] = defaultdict(int)
+_UK_NATIONS = {fold(n) for n in UK_NATIONS}
 
 
 # --------------------------------------------------------------------------- #
@@ -392,6 +403,10 @@ def _report(counts, skipped, apply, prune, limit, scope) -> None:
     logger.info("SKIPPED (no ABC target): colleague_locus=%d; "
                 "phones / is_beta_tester dropped",
                 skipped["colleague_locus"])
+    if UNKNOWN_COUNTRIES:
+        logger.warning("COUNTRY NOT IN THE VOCABULARY (left unset; add a synonym to the "
+                       "country term): %s", "; ".join(
+                           f"{c!r} x{n}" for c, n in sorted(UNKNOWN_COUNTRIES.items())))
     logger.info("=" * 70)
     if not PERSON_HAS_PRIVACY:
         logger.warning("PersonModel does not map 'privacy' on this branch; "
@@ -468,8 +483,37 @@ def _add_person_xrefs(abc, person, cid, col, existing_curies) -> bool:
     return False
 
 
+def _state_and_country(abc, col) -> Tuple[Optional[str], Optional[int]]:
+    """SGD's state, and its country as a country term id. England, Scotland, Wales
+    and Northern Ireland are United Kingdom, the nation kept as the state when SGD
+    has none, as the country migration did to the rows already loaded."""
+    state = _clean(col.get("state"))
+    country = _clean(col.get("country"))
+    if not country:
+        return state, None
+    if not _COUNTRY_IDS:
+        names = abc.execute(text(
+            "SELECT t.name, t.id FROM vocabulary_term_abc t JOIN vocabulary_abc v "
+            "ON v.id = t.vocabulary_abc_id WHERE v.vocabulary = :v"), {"v": COUNTRY_VOCAB}).fetchall()
+        synonyms = abc.execute(text(
+            "SELECT s.synonym_name, t.id FROM vocabulary_term_synonym_abc s "
+            "JOIN vocabulary_term_abc t ON t.id = s.vocabulary_term_abc_id "
+            "JOIN vocabulary_abc v ON v.id = t.vocabulary_abc_id WHERE v.vocabulary = :v"),
+            {"v": COUNTRY_VOCAB}).fetchall()
+        for name, term_id in synonyms:
+            _COUNTRY_IDS.setdefault(fold(name), term_id)
+        _COUNTRY_IDS.update({fold(name): term_id for name, term_id in names})
+    if fold(country) in _UK_NATIONS and not state:
+        state = country
+    term_id = _COUNTRY_IDS.get(fold(country))
+    if term_id is None:
+        UNKNOWN_COUNTRIES[country] += 1
+    return state, term_id
+
+
 def _create_person(abc, cid, col, research_urls, keywords, existing_curies):
     """Create a person row and its child rows. Returns (person, orcid_skipped)."""
+    state, country_id = _state_and_country(abc, col)
     kwargs = dict(
         display_name=display_name_for(col),
         curie=get_next_person_curie(abc),
@@ -477,9 +521,9 @@ def _create_person(abc, cid, col, research_urls, keywords, existing_curies):
         if _clean(col.get("institution")) else None,
         webpage=research_urls.get(cid) or None,
         city=_clean(col.get("city")),
-        state=_clean(col.get("state")),
+        state=state,
         postal_code=_clean(col.get("postal_code")),
-        country=_clean(col.get("country")),
+        country_vocab_term_abc_id=country_id,
         street_address=build_street_address(col),
         biography_research_interest=build_biography(col, keywords.get(cid, [])),
     )
@@ -522,15 +566,16 @@ def _sync_person_scalars(person, cid, col, research_urls, keywords,
                          apply) -> bool:
     """Overwrite person scalar/array columns from SGD; return True if any
     differed. When ``apply`` is False, only detect (no writes)."""
+    state, country_id = _state_and_country(object_session(person), col)
     desired = {
         "display_name": display_name_for(col),
         "institution": [_clean(col.get("institution"))]
         if _clean(col.get("institution")) else None,
         "webpage": research_urls.get(cid) or None,
         "city": _clean(col.get("city")),
-        "state": _clean(col.get("state")),
+        "state": state,
         "postal_code": _clean(col.get("postal_code")),
-        "country": _clean(col.get("country")),
+        "country_vocab_term_abc_id": country_id,
         "street_address": build_street_address(col),
         "biography_research_interest": build_biography(col,
                                                        keywords.get(cid, [])),
@@ -726,15 +771,16 @@ def _update_lab(abc, lab_id, col, lab_url, apply) -> bool:
     lab = abc.get(LaboratoryModel, lab_id)
     if lab is None:
         return False
+    state, country_id = _state_and_country(abc, col)
     desired = {
         "name": f"{display_name_for(col)} Lab",
         "institution": [_clean(col.get("institution"))]
         if _clean(col.get("institution")) else None,
         "webpage": lab_url or None,
         "city": _clean(col.get("city")),
-        "state": _clean(col.get("state")),
+        "state": state,
         "postal_code": _clean(col.get("postal_code")),
-        "country": _clean(col.get("country")),
+        "country_vocab_term_abc_id": country_id,
         "street_address": build_street_address(col),
     }
     changed = False
@@ -967,6 +1013,7 @@ def _delete_obsolete_persons(abc, person_by_cid, dump_all_cids, apply,
 
 
 def _add_lab(abc, pi, col, lab_url) -> int:
+    state, country_id = _state_and_country(abc, col)
     lab = LaboratoryModel(
         curie=get_next_laboratory_curie(abc),
         name=f"{display_name_for(col)} Lab",
@@ -974,9 +1021,9 @@ def _add_lab(abc, pi, col, lab_url) -> int:
         if _clean(col.get("institution")) else None,
         webpage=lab_url or None,
         city=_clean(col.get("city")),
-        state=_clean(col.get("state")),
+        state=state,
         postal_code=_clean(col.get("postal_code")),
-        country=_clean(col.get("country")),
+        country_vocab_term_abc_id=country_id,
         street_address=build_street_address(col),
         status="active",
     )

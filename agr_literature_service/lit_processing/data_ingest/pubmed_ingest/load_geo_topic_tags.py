@@ -29,10 +29,9 @@ curators had deleted. If FB's triage ever starts lagging ingest, the lever is a
 periodic full pass (no --since-days), which is a curation decision for the same
 reason.
 
-There is deliberately no cleanup of tags whose GEO xref has gone away:
-backfill_geo_links only ever inserts GEO cross-references, so -- unlike the PDB
-pipeline, which diffs against a complete current view from RCSB -- there is no
-authoritative "no longer in GEO" set to delete against.
+Every run also removes this pipeline's tag from papers that have no GEO link left:
+backfill_geo_links.py --sync, which runs just before, takes off the links GEO no longer
+has (SCRUM-6848).
 """
 import argparse
 import logging
@@ -59,6 +58,9 @@ from agr_literature_service.api.schemas.topic_entity_tag_schemas import (
 from agr_literature_service.api.user import set_global_user_id
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.backfill_geo_links import (
     _since_days_threshold,
+)
+from agr_literature_service.lit_processing.data_ingest.utils.dataset_xref_sync import (
+    remove_topic_tags_without_links,
 )
 from agr_literature_service.lit_processing.utils.sqlalchemy_utils import (
     create_postgres_session,
@@ -250,7 +252,7 @@ def load(mod_abbreviation: str = DEFAULT_MOD_ABBREVIATION,
         # a dry run skips it along with every other write.
         set_global_user_id(db, path.basename(__file__).replace(".py", ""))
     counts = {"refs_scanned": 0, "tet_created": 0, "tet_skipped_duplicate": 0,
-              "errors": 0, "aborted": 0}
+              "errors": 0, "aborted": 0, "tet_removed": 0, "removal_blocked": 0}
     try:
         source_id = get_or_create_source(db, mod_abbreviation, create=not dry_run)
         if references is None:
@@ -281,10 +283,15 @@ def load(mod_abbreviation: str = DEFAULT_MOD_ABBREVIATION,
                     + counts["errors"], counts["refs_scanned"])
                 break
 
+        if source_id is not None:
+            counts["tet_removed"], allowed = remove_topic_tags_without_links(
+                db, source_id, GEO_CURIE_PREFIX, dry_run)
+            counts["removal_blocked"] = int(not allowed)
+
         logger.info("GEO topic tag pipeline done: refs_scanned=%d tet_created=%d "
-                    "tet_skipped_duplicate=%d errors=%d aborted=%d",
-                    counts["refs_scanned"], counts["tet_created"],
-                    counts["tet_skipped_duplicate"], counts["errors"], counts["aborted"])
+                    "tet_skipped_duplicate=%d tet_removed=%d errors=%d aborted=%d",
+                    counts["refs_scanned"], counts["tet_created"], counts["tet_skipped_duplicate"],
+                    counts["tet_removed"], counts["errors"], counts["aborted"])
         return counts
     finally:
         if own_session:
@@ -307,7 +314,7 @@ def main() -> None:  # pragma: no cover
     args = parser.parse_args()
     counts = load(mod_abbreviation=args.mod, limit=args.limit,
                   since_days=args.since_days, dry_run=args.dry_run)
-    if counts["aborted"]:
+    if counts["aborted"] or counts["removal_blocked"]:
         # Non-zero exit so a cron failure is visible rather than buried in the log.
         sys.exit(1)
 

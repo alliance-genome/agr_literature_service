@@ -9,6 +9,7 @@ import warnings
 from os import environ, makedirs, path
 from dotenv import load_dotenv
 from collections import defaultdict
+from agr_literature_service.lit_processing.utils.marc_language_codes import language_name
 
 from agr_literature_service.lit_processing.data_ingest.utils.author_person_status_updates import \
     apply_author_reload_statuses, discard_author_reload_marks
@@ -32,7 +33,8 @@ from agr_literature_service.lit_processing.data_ingest.utils.file_processing_uti
     get_pmids_from_exclude_list
 from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.xml_to_json import \
     generate_json
-from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references
+from agr_literature_service.lit_processing.data_ingest.post_reference_to_db import post_references, \
+    raise_failed_inserts
 # from agr_literature_service.lit_processing.data_ingest.pubmed_ingest.pubmed_update_resources_nlm import \
 #    update_resource_pubmed_nlm
 from agr_literature_service.lit_processing.data_ingest.dqm_ingest.get_dqm_data import \
@@ -709,15 +711,18 @@ def sort_dqm_references(input_path, input_mod, update_all_papers=False, base_dir
         # sanitize_pubmed_json_list(pmids_wanted, [])
 
         bad_date_published = {}
+        failed_inserts: list = []
         # load new PubMed papers (REFERENCE_PUBMED_<mod>_1.json) into database
         json_filepath = base_path + 'process_dqm_update_' + mod + '/sanitized_reference_json/REFERENCE_PUBMED_' + mod + '_1.json'
         find_unparsable_date_published(json_filepath, bad_date_published)
-        post_references(json_filepath, live_change)
+        post_references(json_filepath, live_change, failed_inserts)
 
         # load new non PubMed papers (REFERENCE_PUBMOD_<mod>_1.json) into database
         json_filepath = base_path + 'process_dqm_update_' + mod + '/sanitized_reference_json/REFERENCE_PUBMOD_' + mod + '_1.json'
         find_unparsable_date_published(json_filepath, bad_date_published)
-        post_references(json_filepath, live_change)
+        post_references(json_filepath, live_change, failed_inserts)
+        # stop before the md5sums are saved, so the MOD's papers are processed again on the next run
+        raise_failed_inserts(failed_inserts)
 
         # update s3 md5sum only if prod, to test develop copy file from s3 prod to s3 develop
         # https://s3.console.aws.amazon.com/s3/buckets/agr-literature?prefix=develop%2Freference%2Fmetadata%2Fmd5sum%2F&region=us-east-1&showversions=false#
@@ -942,6 +947,9 @@ def update_db_entries(mod, mod_to_mod_id, dqm_entries, report_fh, processing_fla
                     db_value = None
                     if field_camel in dqm_entry:
                         dqm_value = dqm_entry[field_camel]
+                        if field_camel == 'language':
+                            # a MOD may send a MARC code; ABC stores the name (SCRUM-7042)
+                            dqm_value = language_name(dqm_value)
                     if field_snake in db_entry:
                         db_value = db_entry[field_snake]
                     if field_camel in ['datePublishedStart', 'datePublishedEnd']:
