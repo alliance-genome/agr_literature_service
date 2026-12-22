@@ -1,9 +1,8 @@
 """What the PDB and GEO loads write, against the database (SCRUM-6848)."""
-import importlib
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import func, text
+from sqlalchemy import text
 
 from agr_literature_service.api.models import CrossReferenceModel, ReferenceModel, TopicEntityTagModel
 from agr_literature_service.api.user import set_global_user_id
@@ -11,13 +10,12 @@ from agr_literature_service.lit_processing.data_ingest.pdb_ingest import load_pd
 from agr_literature_service.lit_processing.data_ingest.utils import dataset_xref_sync as sync_mod
 from agr_literature_service.lit_processing.data_ingest.utils.dataset_xref_sync import sync_dataset_xrefs
 from agr_literature_service.lit_processing.tests.mod_populate_load import populate_test_mods
+from ...ateam_fixture_schema import add_ontology_terms
 from ...fixtures import db, load_name_to_atp_and_relationships_mock  # noqa
-
-one_off = importlib.import_module(
-    "agr_literature_service.lit_processing.oneoff_scripts.SCRUM-6848_remove_duplicate_pdb_tags")
 
 SCRIPT = "load_pdb_associations"
 CURATOR = "some_curator"
+DEPRECATED_DATA_CONTEXT = "ATP:0000325"
 
 
 @pytest.fixture
@@ -25,6 +23,9 @@ def papers(db, monkeypatch):  # noqa
     """Papers P1..P3 with PMIDs 1..3: {pmid: reference_id}"""
     monkeypatch.setattr(pdb, "PDB_CLEANUP_MIN_PAIRS", 1)
     populate_test_mods()
+    add_ontology_terms(db.connection(), [pdb.PROTEIN_STRUCTURE_ATP, pdb.DATA_NOVELTY_NOT_NEW,
+                                         DEPRECATED_DATA_CONTEXT, "ATP:0000405"])
+    db.commit()
     set_global_user_id(db, "setup")
     ids = {}
     for n in ("1", "2", "3"):
@@ -128,7 +129,8 @@ class TestPdbLoad:
 
     def test_new_default_data_context_adds_no_second_tag(self, db, papers):  # noqa
         pdb.load(db, [("1ABC", "1")])
-        db.execute(text("UPDATE topic_entity_tag SET data_context = 'ATP:0000325'"))
+        db.execute(text("UPDATE topic_entity_tag SET data_context_id = "
+                        "(SELECT id FROM ontologyterm WHERE curie = :curie)"), {"curie": DEPRECATED_DATA_CONTEXT})
         db.commit()
         pdb.load(db, [("1ABC", "1")])
         assert tagged(db, papers) == ["1"]
@@ -186,26 +188,3 @@ class TestSyncDatasetXrefs:
         with patch.object(sync_mod.cross_reference_crud, "create", side_effect=RuntimeError("down")):
             result = sync_dataset_xrefs(db, "GEO", [(f"GSE{n}", "1") for n in range(20)], SCRIPT)
         assert (result.errors, result.failed, result.added) == (sync_mod.MAX_CONSECUTIVE_ERRORS, True, 0)
-
-
-class TestRemoveDuplicatePdbTags:
-
-    def test_removes_only_the_old_twin(self, db, papers):  # noqa
-        pdb.load(db, [("1ABC", "1"), ("2DEF", "2"), ("3GHI", "3")])
-        db.execute(text("UPDATE topic_entity_tag SET data_context = 'ATP:0000325'"))
-        db.commit()
-        source_id = pdb.get_or_create_source(db)
-        # papers 1 and 3 got a second tag, paper 2 did not; paper 3's old one has a note
-        for pmid in ("1", "3"):
-            pdb.create_tag(db, pdb._build_topic_tet_payload(
-                db.get(ReferenceModel, papers[pmid]).curie, source_id))
-        db.execute(text("UPDATE topic_entity_tag SET note = 'x' WHERE reference_id = :r "
-                        "AND data_context = 'ATP:0000325'"), {"r": papers["3"]})
-        db.commit()
-        assert one_off.remove_duplicates(db) == {"duplicates": 2, "kept_in_use": 1, "removed": 0}
-        assert db.query(func.count(TopicEntityTagModel.topic_entity_tag_id)).scalar() == 5
-        assert one_off.remove_duplicates(db, commit=True)["removed"] == 1
-        left = {(t.reference_id, t.data_context) for t in db.query(TopicEntityTagModel)}
-        assert left == {(papers["1"], "ATP:0000405"), (papers["2"], "ATP:0000325"),
-                        (papers["3"], "ATP:0000325"), (papers["3"], "ATP:0000405")}
-        assert one_off.remove_duplicates(db, commit=True)["removed"] == 0
