@@ -14,6 +14,7 @@ BASH_ENV=/container.env
 0 13 20 * * /usr/local/bin/run_cron_job.sh download_pdfs_from_europepmc python3 /usr/src/app/agr_literature_service/lit_processing/data_ingest/pubmed_ingest/download_pdfs_from_europepmc.py
 0 13 * * 7 /usr/local/bin/run_cron_job.sh get_emails_from_pubmed_pmc python3 /usr/src/app/agr_literature_service/lit_processing/data_ingest/full_text/get_emails_from_pubmed_pmc.py --commit
 0 15 * * 7 /usr/local/bin/run_cron_job.sh extract_emails python3 /usr/src/app/agr_literature_service/lit_processing/data_ingest/full_text/extract_emails.py
+0 2 * * 6 /usr/local/bin/run_cron_job.sh build_fulltext_index python3 /usr/src/app/agr_literature_service/lit_processing/fulltext_index/build_fulltext_index.py
 0 7 * * 6 /usr/local/bin/run_cron_job.sh check_wft_in_progress python3 /usr/src/app/agr_literature_service/lit_processing/data_check/check_wft_in_progress.py
 0 9 * * 7 /usr/local/bin/run_cron_job.sh load_dqm_resource python3 /usr/src/app/agr_literature_service/lit_processing/data_ingest/dqm_ingest/load_dqm_resource.py
 0 8 * * * /usr/local/bin/run_cron_job.sh sort_dqm_json_reference_updates python3 /usr/src/app/agr_literature_service/lit_processing/data_ingest/dqm_ingest/sort_dqm_json_reference_updates.py

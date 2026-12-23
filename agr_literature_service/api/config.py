@@ -39,6 +39,12 @@ class GlobalConfig(BaseSettings):
     ELASTICSEARCH_PORT: str = Field(..., env="ELASTICSEARCH_PORT")
     ELASTICSEARCH_INDEX: str = Field(..., env="ELASTICSEARCH_INDEX")
 
+    # Separate full-text index (SCRUM-7110). Optional: when the host is unset the
+    # full-text search options and the index sync on file changes stay dormant.
+    FULLTEXT_ELASTICSEARCH_HOST: Optional[str] = Field(None, env="FULLTEXT_ELASTICSEARCH_HOST")
+    FULLTEXT_ELASTICSEARCH_PORT: str = Field("9200", env="FULLTEXT_ELASTICSEARCH_PORT")
+    FULLTEXT_ELASTICSEARCH_INDEX: str = Field("references_fulltext_index", env="FULLTEXT_ELASTICSEARCH_INDEX")
+
     # Embedding generation (SCRUM-6142). Optional: when unset, the pdf2md
     # conversion job skips embedding generation (feature stays dormant).
     OPENAI_API_KEY: Optional[str] = Field(None, env="OPENAI_API_KEY")
